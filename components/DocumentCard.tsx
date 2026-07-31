@@ -1,0 +1,110 @@
+import { Ionicons } from "@expo/vector-icons";
+import { StyleSheet, Text, View } from "react-native";
+import { colors, radius, spacing } from "@/constants/theme";
+import { DocumentItem } from "@/constants/types";
+
+const typeIcons: Record<DocumentItem["type"], keyof typeof Ionicons.glyphMap> = {
+  pdf: "document-text",
+  image: "image",
+  docx: "document",
+  xlsx: "grid",
+  txt: "reader",
+  other: "folder-open",
+};
+
+const typeColors: Record<DocumentItem["type"], string> = {
+  pdf: "#F87171",
+  image: "#34D399",
+  docx: "#6C8CFF",
+  xlsx: "#34D399",
+  txt: "#94A3B8",
+  other: "#64748B",
+};
+
+interface DocumentCardProps {
+  document: DocumentItem;
+  compact?: boolean;
+}
+
+export function DocumentCard({ document, compact = false }: DocumentCardProps) {
+  return (
+    <View style={[styles.card, compact && styles.cardCompact]}>
+      <View style={[styles.iconWrap, { backgroundColor: `${typeColors[document.type]}22` }]}>
+        <Ionicons name={typeIcons[document.type]} size={22} color={typeColors[document.type]} />
+      </View>
+      <View style={styles.content}>
+        <Text style={styles.name} numberOfLines={1}>
+          {document.name}
+        </Text>
+        {!compact && <Text style={styles.summary} numberOfLines={2}>{document.summary}</Text>}
+        <View style={styles.meta}>
+          <Text style={styles.metaText}>{document.folder}</Text>
+          <Text style={styles.dot}>•</Text>
+          <Text style={styles.metaText}>{document.size}</Text>
+          {!document.synced && (
+            <>
+              <Text style={styles.dot}>•</Text>
+              <Text style={styles.pending}>Not synced</Text>
+            </>
+          )}
+        </View>
+      </View>
+      <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  card: {
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: colors.surface,
+    borderRadius: radius.md,
+    padding: spacing.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+    gap: spacing.md,
+  },
+  cardCompact: {
+    padding: spacing.sm + 4,
+  },
+  iconWrap: {
+    width: 44,
+    height: 44,
+    borderRadius: radius.sm,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  content: {
+    flex: 1,
+    gap: 4,
+  },
+  name: {
+    color: colors.text,
+    fontSize: 15,
+    fontWeight: "600",
+  },
+  summary: {
+    color: colors.textSecondary,
+    fontSize: 13,
+    lineHeight: 18,
+  },
+  meta: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    marginTop: 2,
+  },
+  metaText: {
+    color: colors.textMuted,
+    fontSize: 12,
+  },
+  dot: {
+    color: colors.textMuted,
+    fontSize: 12,
+  },
+  pending: {
+    color: colors.warning,
+    fontSize: 12,
+  },
+});
