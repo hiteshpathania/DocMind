@@ -1,5 +1,5 @@
 import { Ionicons } from "@expo/vector-icons";
-import { StyleSheet, Text, View } from "react-native";
+import { Pressable, StyleSheet, Text, View } from "react-native";
 import { colors, radius, spacing } from "@/constants/theme";
 import { DocumentItem } from "@/constants/types";
 
@@ -24,49 +24,86 @@ const typeColors: Record<DocumentItem["type"], string> = {
 interface DocumentCardProps {
   document: DocumentItem;
   compact?: boolean;
+  onOpen?: () => void;
+  onDownload?: () => void;
+  onDelete?: () => void;
 }
 
-export function DocumentCard({ document, compact = false }: DocumentCardProps) {
+export function DocumentCard({
+  document,
+  compact = false,
+  onOpen,
+  onDownload,
+  onDelete,
+}: DocumentCardProps) {
   return (
     <View style={[styles.card, compact && styles.cardCompact]}>
-      <View style={[styles.iconWrap, { backgroundColor: `${typeColors[document.type]}22` }]}>
-        <Ionicons name={typeIcons[document.type]} size={22} color={typeColors[document.type]} />
+      <View style={styles.mainRow}>
+        <View style={[styles.iconWrap, { backgroundColor: `${typeColors[document.type]}22` }]}>
+          <Ionicons name={typeIcons[document.type]} size={22} color={typeColors[document.type]} />
+        </View>
+        <View style={styles.content}>
+          <Text style={styles.name} numberOfLines={1}>
+            {document.name}
+          </Text>
+          {!compact && <Text style={styles.summary} numberOfLines={2}>{document.summary}</Text>}
+          <View style={styles.meta}>
+            <Text style={styles.metaText}>{document.folder}</Text>
+            <Text style={styles.dot}>•</Text>
+            <Text style={styles.metaText}>{document.size}</Text>
+            {!document.synced && (
+              <>
+                <Text style={styles.dot}>•</Text>
+                <Text style={styles.pending}>Not synced</Text>
+              </>
+            )}
+          </View>
+        </View>
+        {compact && <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />}
       </View>
-      <View style={styles.content}>
-        <Text style={styles.name} numberOfLines={1}>
-          {document.name}
-        </Text>
-        {!compact && <Text style={styles.summary} numberOfLines={2}>{document.summary}</Text>}
-        <View style={styles.meta}>
-          <Text style={styles.metaText}>{document.folder}</Text>
-          <Text style={styles.dot}>•</Text>
-          <Text style={styles.metaText}>{document.size}</Text>
-          {!document.synced && (
-            <>
-              <Text style={styles.dot}>•</Text>
-              <Text style={styles.pending}>Not synced</Text>
-            </>
+
+      {!compact && (onOpen || onDownload || onDelete) && (
+        <View style={styles.actionsRow}>
+          {onOpen && (
+            <Pressable style={({ pressed }) => [styles.actionChip, pressed && styles.pressed]} onPress={onOpen}>
+              <Ionicons name="eye-outline" size={14} color={colors.primary} />
+              <Text style={[styles.actionChipText, { color: colors.primary }]}>Open</Text>
+            </Pressable>
+          )}
+          {onDownload && (
+            <Pressable style={({ pressed }) => [styles.actionChip, pressed && styles.pressed]} onPress={onDownload}>
+              <Ionicons name="download-outline" size={14} color={colors.accent} />
+              <Text style={[styles.actionChipText, { color: colors.accent }]}>Download</Text>
+            </Pressable>
+          )}
+          {onDelete && (
+            <Pressable style={({ pressed }) => [styles.actionChip, styles.deleteChip, pressed && styles.pressed]} onPress={onDelete}>
+              <Ionicons name="trash-outline" size={14} color={colors.error} />
+              <Text style={[styles.actionChipText, { color: colors.error }]}>Delete</Text>
+            </Pressable>
           )}
         </View>
-      </View>
-      <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
+      )}
     </View>
   );
 }
 
 const styles = StyleSheet.create({
   card: {
-    flexDirection: "row",
-    alignItems: "center",
     backgroundColor: colors.surface,
     borderRadius: radius.md,
     padding: spacing.md,
     borderWidth: 1,
     borderColor: colors.border,
-    gap: spacing.md,
+    gap: spacing.sm + 2,
   },
   cardCompact: {
     padding: spacing.sm + 4,
+  },
+  mainRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.md,
   },
   iconWrap: {
     width: 44,
@@ -106,5 +143,35 @@ const styles = StyleSheet.create({
   pending: {
     color: colors.warning,
     fontSize: 12,
+  },
+  actionsRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.sm,
+    marginTop: 4,
+    paddingTop: spacing.xs + 2,
+    borderTopWidth: 1,
+    borderTopColor: `${colors.border}66`,
+  },
+  actionChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: spacing.sm + 2,
+    paddingVertical: 5,
+    borderRadius: radius.full,
+    backgroundColor: colors.background,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  deleteChip: {
+    borderColor: `${colors.error}33`,
+  },
+  actionChipText: {
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  pressed: {
+    opacity: 0.75,
   },
 });

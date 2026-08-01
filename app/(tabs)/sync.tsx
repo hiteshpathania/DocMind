@@ -8,7 +8,7 @@ import * as FileSystem from "expo-file-system";
 import { colors, radius, spacing } from "@/constants/theme";
 import { getStoredDocuments, saveStoredDocuments, DOCUMENTS_DIR, formatBytes } from "@/utils/storage";
 import { isGeminiKeyConfigured } from "@/utils/gemini";
-import { GEMINI_MODEL, GEMINI_API_VERSION } from "@/constants/config";
+import { GROQ_MODEL } from "@/constants/config";
 
 export default function SettingsScreen() {
   const [docCount, setDocCount] = useState(0);
@@ -113,7 +113,7 @@ export default function SettingsScreen() {
         </LinearGradient>
 
         <View style={styles.section}>
-          <Text style={styles.sectionTitle}>Gemini AI Integration</Text>
+          <Text style={styles.sectionTitle}>Groq AI Integration</Text>
           <View style={[styles.infoBox, apiKeyStatus ? styles.infoBoxSuccess : styles.infoBoxWarning]}>
             <Ionicons
               name={apiKeyStatus ? "checkmark-circle" : "alert-circle"}
@@ -122,12 +122,12 @@ export default function SettingsScreen() {
             />
             <View style={styles.infoTextWrap}>
               <Text style={[styles.infoTitle, { color: apiKeyStatus ? colors.accent : colors.error }]}>
-                {apiKeyStatus ? "Gemini API Key Configured" : "Gemini API Key Missing"}
+                {apiKeyStatus ? "Groq API Key Configured" : "Groq API Key Missing"}
               </Text>
               <Text style={styles.infoText}>
                 {apiKeyStatus
-                  ? `EXPO_PUBLIC_GEMINI_API_KEY environment variable is successfully loaded.\n\nActive Model: ${GEMINI_MODEL}\nAPI Endpoint: v1 (Stable)\n\nMultimodal PDF/Image parsing and document context-aware chat are fully functional.`
-                  : "AI features require the EXPO_PUBLIC_GEMINI_API_KEY environment variable to be configured. Please set it in your local environment and restart Expo."}
+                  ? `EXPO_PUBLIC_GROQ_API_KEY environment variable is successfully loaded.\n\nActive Model: ${GROQ_MODEL}\nAPI Endpoint: Groq OpenAI Chat Completions\n\nDocument context-aware chat is active.`
+                  : "AI features require the EXPO_PUBLIC_GROQ_API_KEY environment variable to be configured. Please set it in your local environment and restart Expo."}
               </Text>
             </View>
           </View>

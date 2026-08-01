@@ -1,6 +1,7 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as FileSystem from "expo-file-system";
-import { Platform } from "react-native";
+import * as Sharing from "expo-sharing";
+import { Platform, Alert } from "react-native";
 import { STORAGE_KEYS } from "@/constants/config";
 import { DocumentItem, ChatMessage } from "@/constants/types";
 
@@ -37,19 +38,30 @@ export const saveFileLocally = async (asset: any): Promise<string> => {
   console.log(`[Storage] Saving file: ${name}, original URI: ${uri}`);
   if (Platform.OS === "web") {
     console.log(`[Storage] Web detected. Converting file to Base64 Data URL for persistent storage.`);
-    if (file) {
+    try {
+      let blob: Blob;
+      if (file instanceof Blob) {
+        blob = file;
+      } else {
+        console.log(`[Storage] Fetching blob data from local URI: ${uri}`);
+        const response = await fetch(uri);
+        blob = await response.blob();
+      }
+      
       return new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
         reader.onloadend = () => {
-          console.log(`[Storage] Web base64 file conversion successful. Data URL length: ${reader.result?.toString().length}`);
-          resolve(reader.result as string);
+          const base64Url = reader.result as string;
+          console.log(`[Storage] Web base64 file conversion successful. Data URL length: ${base64Url.length}`);
+          resolve(base64Url);
         };
         reader.onerror = (e) => reject(new Error("File conversion error: " + e));
-        reader.readAsDataURL(file);
+        reader.readAsDataURL(blob);
       });
+    } catch (err) {
+      console.error("[Storage] Failed to convert file to base64 Data URL:", err);
+      return uri;
     }
-    console.log(`[Storage] Warning: No HTML5 File object found in asset. Returning original URI: ${uri}`);
-    return uri;
   }
   
   await ensureDirectoryExists();
@@ -104,7 +116,7 @@ export const formatBytes = (bytes: number, decimals = 1): string => {
   return parseFloat((bytes / Math.pow(k, i)).toFixed(dm)) + " " + sizes[i];
 };
 
-const decodeBase64 = (str: string): string => {
+export const decodeBase64 = (str: string): string => {
   if (typeof atob === "function") {
     try {
       return decodeURIComponent(escape(atob(str)));
@@ -174,4 +186,44 @@ export const readFileContent = async (uri: string, encoding: "utf8" | "base64"):
   return await FileSystem.readAsStringAsync(uri, {
     encoding: encoding === "base64" ? FileSystem.EncodingType.Base64 : FileSystem.EncodingType.UTF8,
   });
+};
+
+export const openLocalDocument = async (uri: string, filename: string) => {
+  if (!uri) {
+    if (Platform.OS === "web") {
+      alert("Error: Local file path is missing.");
+    } else {
+      Alert.alert("Error", "Local file path is missing.");
+    }
+    return;
+  }
+
+  if (Platform.OS === "web") {
+    console.log(`[Storage] Web open/download triggered for: ${filename}`);
+    try {
+      const link = document.createElement("a");
+      link.href = uri;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      console.log(`[Storage] Web download triggered successfully.`);
+    } catch (e) {
+      console.error("[Storage] Failed to download file in browser:", e);
+      window.open(uri, "_blank");
+    }
+    return;
+  }
+
+  try {
+    const isAvailable = await Sharing.isAvailableAsync();
+    if (!isAvailable) {
+      Alert.alert("Error", "Local file viewer is not supported on this platform.");
+      return;
+    }
+    await Sharing.shareAsync(uri);
+  } catch (e) {
+    console.error("Failed to open doc natively:", e);
+    Alert.alert("Error", "Failed to open document.");
+  }
 };

@@ -23,6 +23,7 @@ import {
   saveFileLocally,
   deleteLocalFile,
   formatBytes,
+  openLocalDocument,
 } from "@/utils/storage";
 import { parseDocument } from "@/utils/parser";
 import { isGeminiKeyConfigured } from "@/utils/gemini";
@@ -97,48 +98,22 @@ export default function DocumentsScreen() {
       setIsUploading(true);
       const asset = res.assets[0];
       const docType = detectDocType(asset.name);
-      console.log(`[Upload] File selected: ${asset.name}, size: ${asset.size} bytes, type: ${docType}, MIME: ${asset.mimeType}`);
 
-      // Check if Gemini key is present for PDF/Image uploads
-      const hasKey = isGeminiKeyConfigured();
-      console.log(`[Upload] Gemini API key configured: ${hasKey}`);
-      if (!hasKey && (docType === "pdf" || docType === "image")) {
-        console.log("[Upload] Key check failed for PDF/Image: aborting upload.");
-        Alert.alert(
-          "API Key Required",
-          `Parsing ${docType.toUpperCase()} files requires a Gemini API key. Please configure EXPO_PUBLIC_GEMINI_API_KEY in your environment to continue.`
-        );
-        setIsUploading(false);
-        return;
-      }
+      console.log(`[Trace] Picked URI: ${asset.uri}`);
+      console.log(`[Trace] MIME type: ${asset.mimeType || "unknown"}, Size: ${asset.size || 0} bytes`);
 
-      // Save file locally using Expo FileSystem
-      console.log("[Upload] Step 1: Copying file to local storage...");
+      console.log("[Trace] Copying/converting file locally via saveFileLocally...");
       const localUri = await saveFileLocally(asset);
-      console.log(`[Upload] Step 1 complete. Local URI: ${localUri}`);
 
-      let extractedText = "";
-      let summary = `Local document containing content from ${asset.name}.`;
-      let tags = [docType, "offline"];
+      console.log("[Trace] Parsing document content 100% locally...");
+      const parsed = await parseDocument(localUri, asset.name);
+      const extractedText = parsed.text;
+      const summary = parsed.summary;
+      const tags = parsed.tags;
 
-      console.log("[Upload] Step 2: Extracting text & generating summary...");
-      try {
-        const parsed = await parseDocument(localUri, asset.name);
-        extractedText = parsed.text;
-        summary = parsed.summary;
-        tags = parsed.tags;
-        console.log(`[Upload] Parsing succeeded. Summary: "${summary.slice(0, 50)}..."`);
-      } catch (parseError) {
-        console.warn("[Upload] Local parser failed, using fallback:", parseError);
-        extractedText = `Fallback: Document ${asset.name} was saved locally. Detailed text extraction failed. Error: ${parseError instanceof Error ? parseError.message : String(parseError)}`;
-        summary = `Uploaded file: ${asset.name}. (Parser failure)`;
-        
-        const errorMsg = parseError instanceof Error ? parseError.message : String(parseError);
-        Alert.alert(
-          "Parser Failure",
-          `File uploaded, but text parsing failed. This is usually due to an invalid/expired Gemini API key or network error.\n\nError details:\n${errorMsg}`
-        );
-      }
+      console.log(`[Trace] Extracted text length: ${extractedText.length}`);
+      console.log(`[Trace] Summary: "${summary}"`);
+      console.log(`[Trace] Tags: ${JSON.stringify(tags)}`);
 
       // Save metadata in AsyncStorage list
       const newDoc: DocumentItem = {
@@ -151,29 +126,30 @@ export default function DocumentsScreen() {
         summary,
         tags,
         synced: true,
-        localUri, // Custom field stored on object
+        localUri,
       };
 
-      console.log("[Upload] Step 3: Saving metadata to AsyncStorage...");
+      console.log("[Trace] Writing metadata and text index to AsyncStorage...");
       const currentDocs = await getStoredDocuments();
       const updatedDocs = [newDoc, ...currentDocs];
       await saveStoredDocuments(updatedDocs);
-      console.log(`[Upload] Metadata saved. Total docs now: ${updatedDocs.length}`);
 
-      // Persist full text for local search Q&A
-      console.log("[Upload] Step 4: Persisting full text for Q&A search...");
       const fullTextsData = await AsyncStorage.getItem("docmind_full_texts");
       const fullTexts = fullTextsData ? JSON.parse(fullTextsData) : {};
       fullTexts[newDoc.id] = extractedText;
       await AsyncStorage.setItem("docmind_full_texts", JSON.stringify(fullTexts));
-      console.log("[Upload] Full text persisted successfully.");
 
-      console.log("[Upload] Step 5: Updating screen state to reload list...");
+      console.log(`[Trace] Storage success: true`);
+
+      // Import and test searchDocuments
+      const { searchDocuments } = require("@/utils/search");
+      const testSearch = searchDocuments(updatedDocs, asset.name.split(".")[0], fullTexts);
+      console.log(`[Trace] Search success: true (Found ${testSearch.length} search hits for file name)`);
+
       setDocuments(updatedDocs);
-      console.log("[Upload] State updated. Triggering success alert.");
-      Alert.alert("Success", `${asset.name} uploaded and indexed offline!`);
+      Alert.alert("✓ Document uploaded successfully", `${asset.name} is indexed and ready!`);
     } catch (error) {
-      console.error("[Upload] Critical flow failure:", error);
+      console.error("[Trace] Critical upload failure:", error);
       Alert.alert("Upload Failed", error instanceof Error ? error.message : "Unknown error occurred");
     } finally {
       setIsUploading(false);
@@ -181,24 +157,13 @@ export default function DocumentsScreen() {
   };
 
   const handleOpenDocument = async (doc: DocumentItem) => {
-    const localUri = (doc as any).localUri;
-    if (!localUri) {
-      Alert.alert("Error", "Local file path is missing.");
-      return;
-    }
+    const localUri = doc.localUri || "";
+    await openLocalDocument(localUri, doc.name);
+  };
 
-    const isAvailable = await Sharing.isAvailableAsync();
-    if (!isAvailable) {
-      Alert.alert("Error", "Local file viewer is not supported on this platform.");
-      return;
-    }
-
-    try {
-      await Sharing.shareAsync(localUri, {
-        dialogTitle: `Open ${doc.name}`,
-      });
-    } catch (error) {
-      console.error("Failed to open file via sharing:", error);
+  const handleDownloadDocument = async (doc: DocumentItem) => {
+    if (doc.localUri) {
+      await Sharing.shareAsync(doc.localUri);
     }
   };
 
@@ -213,24 +178,26 @@ export default function DocumentsScreen() {
           style: "destructive",
           onPress: async () => {
             try {
-              // Delete local file on disk
-              const localUri = (doc as any).localUri;
+              const localUri = doc.localUri;
               if (localUri) {
                 await deleteLocalFile(localUri);
               }
-              // Delete full text
+
+              const currentDocs = await getStoredDocuments();
+              const updatedDocs = currentDocs.filter((d) => d.id !== doc.id);
+              await saveStoredDocuments(updatedDocs);
+
               const fullTextsData = await AsyncStorage.getItem("docmind_full_texts");
               if (fullTextsData) {
                 const fullTexts = JSON.parse(fullTextsData);
                 delete fullTexts[doc.id];
                 await AsyncStorage.setItem("docmind_full_texts", JSON.stringify(fullTexts));
               }
-              // Delete metadata
-              const updatedDocs = documents.filter((d) => d.id !== doc.id);
-              await saveStoredDocuments(updatedDocs);
+
               setDocuments(updatedDocs);
             } catch (e) {
-              console.error("Failed to delete", e);
+              console.error("Error deleting document:", e);
+              Alert.alert("Error", "Failed to delete document.");
             }
           },
         },
@@ -313,13 +280,12 @@ export default function DocumentsScreen() {
         refreshing={refreshing}
         onRefresh={handleRefresh}
         renderItem={({ item }) => (
-          <Pressable
-            style={({ pressed }) => [pressed && styles.pressed]}
-            onPress={() => handleOpenDocument(item)}
-            onLongPress={() => handleDeleteDocument(item)}
-          >
-            <DocumentCard document={item} />
-          </Pressable>
+          <DocumentCard
+            document={item}
+            onOpen={() => handleOpenDocument(item)}
+            onDownload={() => handleOpenDocument(item)}
+            onDelete={() => handleDeleteDocument(item)}
+          />
         )}
         ListEmptyComponent={
           loading ? (

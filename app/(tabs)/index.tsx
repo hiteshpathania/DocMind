@@ -18,7 +18,7 @@ import { ChatInput } from "@/components/ChatInput";
 import { QuickPromptsRow } from "@/components/QuickPrompt";
 import { initialChatMessages } from "@/constants/mockData";
 import { colors, spacing, radius } from "@/constants/theme";
-import { ChatMessage } from "@/constants/types";
+import { ChatMessage, DocumentItem } from "@/constants/types";
 import { getStoredDocuments, getStoredChatMessages, saveStoredChatMessages } from "@/utils/storage";
 import { queryGeminiChat, isGeminiKeyConfigured } from "@/utils/gemini";
 import { searchDocuments } from "@/utils/search";
@@ -66,6 +66,25 @@ export default function ChatScreen() {
     }
   };
 
+  const GREETINGS = [
+    "hi",
+    "hello",
+    "hey",
+    "good morning",
+    "good evening",
+    "good afternoon",
+    "thanks",
+    "thank you",
+    "who are you",
+    "what can you do",
+    "help",
+  ];
+
+  const isGreetingMessage = (msg: string): boolean => {
+    const cleaned = msg.toLowerCase().replace(/[^a-z0-9\s]/g, "").trim();
+    return GREETINGS.some((g) => cleaned === g || cleaned.startsWith(g + " "));
+  };
+
   const sendMessage = useCallback(
     async (text: string) => {
       const trimmed = text.trim();
@@ -88,54 +107,71 @@ export default function ChatScreen() {
       setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 100);
 
       try {
-        console.log("[Chat] Verifying Gemini API Key...");
         if (!isGeminiKeyConfigured()) {
-          console.error("[Chat] Gemini API Key check failed.");
-          throw new Error("Gemini API Key is missing. Please configure EXPO_PUBLIC_GEMINI_API_KEY.");
+          throw new Error("Groq API Key is missing. Please configure EXPO_PUBLIC_GROQ_API_KEY.");
         }
 
-        console.log("[Chat] Loading local documents...");
         const docs = await getStoredDocuments();
-        console.log(`[Chat] Loaded ${docs.length} local documents.`);
-
         const fullTextsData = await AsyncStorage.getItem("docmind_full_texts");
         const fullTexts = fullTextsData ? JSON.parse(fullTextsData) : {};
 
-        console.log(`[Chat] Running search matching for query: "${trimmed}"`);
-        const searchResults = searchDocuments(docs, trimmed, fullTexts);
-        const relevantResults = searchResults.filter((r) => r.score > 0);
-        console.log(`[Chat] Found ${relevantResults.length} relevant search results.`);
+        let context = "";
+        let topDocs: DocumentItem[] = [];
 
-        // Build context from top relevant documents (even if empty)
-        const topDocs = relevantResults.slice(0, 3);
-        const contextParts = topDocs.map((r, i) => {
-          const docText = fullTexts[r.doc.id] || "";
-          return `Document [${i + 1}]: ${r.doc.name}\nContent:\n${docText.slice(0, 6000)}`;
-        });
-        const context = contextParts.join("\n\n");
-        console.log(`[Chat] Created context. Characters length: ${context.length}`);
+        if (isGreetingMessage(trimmed)) {
+          console.log(`[Retrieval Trace] Greeting detected ("${trimmed}"). Skipping document search.`);
+          context = "Conversational chat (no document search requested).";
+          topDocs = [];
+        } else {
+          const searchResults = searchDocuments(docs, trimmed, fullTexts);
+          const relevantResults = searchResults.filter((r) => r.score > 0);
 
-        // Format history for Gemini chat (alternate user and model role)
-        const chatHistory: { role: "user" | "model"; parts: { text: string }[] }[] = [];
+          console.log(`Question: ${trimmed}`);
+          console.log(`Matched documents: ${relevantResults.map((r) => r.doc.name).join(", ") || "None"}`);
+          console.log(`Scores: ${searchResults.map((r) => `${r.doc.name}: ${r.score}`).join(", ") || "None"}`);
+
+          if (relevantResults.length > 0) {
+            topDocs = relevantResults.slice(0, 3).map((r) => r.doc);
+          } else if (docs.length > 0) {
+            console.log(`[Retrieval Trace] No document scored above threshold. Falling back to first ${Math.min(docs.length, 3)} uploaded documents.`);
+            topDocs = docs.slice(0, 3);
+          } else {
+            topDocs = [];
+          }
+
+          if (topDocs.length > 0) {
+            const contextParts = topDocs.map((doc, i) => {
+              const docText = fullTexts[doc.id] || doc.summary || "";
+              return `Document [${i + 1}]: ${doc.name}\nContent:\n${docText.slice(0, 6000)}`;
+            });
+            context = contextParts.join("\n\n");
+          } else {
+            context = "No relevant uploaded documents were found.";
+          }
+        }
+
+        console.log(`Context length: ${context.length}`);
+        console.log(`Groq request sent: true`);
+
+        // Format history for Groq API
+        const chatHistory: { role: "user" | "assistant"; content: string }[] = [];
         const recentMessages = messages.slice(-6);
         for (const msg of recentMessages) {
           if (msg.id === "welcome") continue;
           chatHistory.push({
-            role: msg.role === "user" ? "user" : "model",
-            parts: [{ text: msg.content }],
+            role: msg.role === "user" ? "user" : "assistant",
+            content: msg.content,
           });
         }
 
-        console.log("[Chat] Calling queryGeminiChat API helper...");
         const replyText = await queryGeminiChat(trimmed, context, chatHistory);
-        console.log(`[Chat] queryGeminiChat returned response. Length: ${replyText.length}`);
 
         const assistantMessage: ChatMessage = {
           id: `assistant-${Date.now()}`,
           role: "assistant",
           content: replyText,
           timestamp: new Date().toISOString(),
-          documents: topDocs.length > 0 ? topDocs.map((r) => r.doc) : undefined,
+          documents: topDocs.length > 0 ? topDocs : undefined,
         };
 
         const updated = [...newMsgs, assistantMessage];
@@ -147,10 +183,7 @@ export default function ChatScreen() {
         const assistantMessage: ChatMessage = {
           id: `assistant-${Date.now()}`,
           role: "assistant",
-          content:
-            error instanceof Error
-              ? `AI Connection Error: ${error.message}`
-              : "An unknown error occurred while communicating with the Gemini API.",
+          content: "AI is temporarily unavailable.",
           timestamp: new Date().toISOString(),
         };
 
@@ -172,17 +205,16 @@ export default function ChatScreen() {
         <View style={styles.headerRow}>
           <View>
             <Text style={styles.title}>DocMind</Text>
-            <Text style={styles.subtitle}>Serverless Document AI Assistant</Text>
+            <Text style={styles.subtitle}>Serverless Document AI Assistant (Groq LLM)</Text>
           </View>
           <View style={styles.headerRight}>
-            {messages.length > 1 && (
-              <Pressable
-                style={({ pressed }) => [styles.clearBtn, pressed && styles.pressed]}
-                onPress={handleClearChat}
-              >
-                <Ionicons name="trash-outline" size={18} color={colors.textSecondary} />
-              </Pressable>
-            )}
+            <Pressable
+              style={({ pressed }) => [styles.clearBtn, pressed && styles.pressed]}
+              onPress={handleClearChat}
+            >
+              <Ionicons name="trash-outline" size={16} color={colors.textSecondary} />
+              <Text style={styles.clearBtnText}>Clear Chat</Text>
+            </Pressable>
             <View style={[styles.statusDot, isApiKeyPresent && styles.statusOnline]}>
               <Ionicons
                 name={isApiKeyPresent ? "sparkles" : "alert-circle"}
@@ -198,7 +230,7 @@ export default function ChatScreen() {
         <View style={styles.warningBanner}>
           <Ionicons name="warning" size={16} color={colors.warning} />
           <Text style={styles.warningText}>
-            Gemini API key is not configured. Please set the EXPO_PUBLIC_GEMINI_API_KEY environment variable.
+            Groq API key is not configured. Please set the EXPO_PUBLIC_GROQ_API_KEY environment variable.
           </Text>
         </View>
       )}
@@ -290,14 +322,20 @@ const styles = StyleSheet.create({
     borderColor: `${colors.accent}44`,
   },
   clearBtn: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
-    backgroundColor: colors.surfaceElevated,
+    flexDirection: "row",
     alignItems: "center",
-    justifyContent: "center",
+    gap: 4,
+    paddingHorizontal: spacing.sm + 4,
+    paddingVertical: 6,
+    borderRadius: radius.full,
+    backgroundColor: colors.surfaceElevated,
     borderWidth: 1,
     borderColor: colors.border,
+  },
+  clearBtnText: {
+    color: colors.textSecondary,
+    fontSize: 12,
+    fontWeight: "500",
   },
   warningBanner: {
     flexDirection: "row",
