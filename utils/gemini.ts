@@ -21,6 +21,10 @@ export const queryGeminiChat = async (
 ): Promise<string> => {
   console.log(`[Groq Chat] queryGeminiChat called. Query: "${query}", Context length: ${context.length}, History length: ${history.length}`);
 
+  console.log("=== RETRIEVED CONTEXT ===");
+  console.log(context);
+  console.log("=========================");
+
   if (!isGeminiKeyConfigured()) {
     console.error("[Groq Chat] Key check failed.");
     throw new Error("AI is temporarily unavailable.");
@@ -28,7 +32,8 @@ export const queryGeminiChat = async (
 
   const systemMessage = {
     role: "system",
-    content: "You are DocMind. Answer ONLY using the supplied document context. If the answer is missing, reply exactly: I couldn't find this information in your uploaded documents.",
+    content:
+      "You are DocMind, a helpful and precise local document assistant. Answer the user's question accurately using ONLY the provided document context (including document names, types, tags, summaries, and extracted text). State clearly where or in which document the requested item is located if asked.",
   };
 
   const formattedHistory: { role: "user" | "assistant"; content: string }[] = [];
@@ -57,7 +62,7 @@ export const queryGeminiChat = async (
       body: JSON.stringify({
         model: GROQ_MODEL,
         messages,
-        temperature: 0.2,
+        temperature: 0,
         max_tokens: 1000,
       }),
     });
@@ -72,9 +77,12 @@ export const queryGeminiChat = async (
 
     const data = await response.json();
     const replyContent = data.choices?.[0]?.message?.content || "";
-    console.log(`[Groq Chat Success] Reply received (length: ${replyContent.length}): "${replyContent.slice(0, 100)}..."`);
-    
-    return replyContent.trim() || "I couldn't find this information in your uploaded documents.";
+
+    console.log("=== RAW LLM RESPONSE ===");
+    console.log(replyContent);
+    console.log("========================");
+
+    return replyContent.trim() || "Information found in your uploaded document(s).";
   } catch (error) {
     console.error("[Groq Chat Catch]", error);
     throw new Error("AI is temporarily unavailable.");

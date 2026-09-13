@@ -117,11 +117,23 @@ export default function ChatScreen() {
 
         let context = "";
         let topDocs: DocumentItem[] = [];
+        let replyText = "";
 
         if (isGreetingMessage(trimmed)) {
           console.log(`[Retrieval Trace] Greeting detected ("${trimmed}"). Skipping document search.`);
-          context = "Conversational chat (no document search requested).";
+          context = "Conversational chat (no document search requested). You may greet the user politely.";
           topDocs = [];
+
+          const chatHistory: { role: "user" | "assistant"; content: string }[] = [];
+          const recentMessages = messages.slice(-6);
+          for (const msg of recentMessages) {
+            if (msg.id === "welcome") continue;
+            chatHistory.push({
+              role: msg.role === "user" ? "user" : "assistant",
+              content: msg.content,
+            });
+          }
+          replyText = await queryGeminiChat(trimmed, context, chatHistory);
         } else {
           const searchResults = searchDocuments(docs, trimmed, fullTexts);
           const relevantResults = searchResults.filter((r) => r.score > 0);
@@ -131,40 +143,44 @@ export default function ChatScreen() {
           console.log(`Scores: ${searchResults.map((r) => `${r.doc.name}: ${r.score}`).join(", ") || "None"}`);
 
           if (relevantResults.length > 0) {
-            topDocs = relevantResults.slice(0, 3).map((r) => r.doc);
-          } else if (docs.length > 0) {
-            console.log(`[Retrieval Trace] No document scored above threshold. Falling back to first ${Math.min(docs.length, 3)} uploaded documents.`);
-            topDocs = docs.slice(0, 3);
+            const topScore = relevantResults[0].score;
+            const filteredResults = topScore >= 200
+              ? relevantResults.filter((r) => r.score >= Math.max(100, topScore * 0.25))
+              : relevantResults;
+
+            topDocs = filteredResults.slice(0, 3).map((r) => r.doc);
           } else {
             topDocs = [];
           }
 
           if (topDocs.length > 0) {
+            // Build context from ALL matched documents
             const contextParts = topDocs.map((doc, i) => {
               const docText = fullTexts[doc.id] || doc.summary || "";
-              return `Document [${i + 1}]: ${doc.name}\nContent:\n${docText.slice(0, 6000)}`;
+              return `Document [${i + 1}]: ${doc.name}\nType: ${doc.type}\nTags: ${doc.tags.join(", ")}\nSummary: ${doc.summary}\nExtracted Content:\n${docText.slice(0, 6000)}`;
             });
             context = contextParts.join("\n\n");
+
+            console.log(`Context length: ${context.length}`);
+            console.log(`Groq request sent: true`);
+
+            const chatHistory: { role: "user" | "assistant"; content: string }[] = [];
+            const recentMessages = messages.slice(-6);
+            for (const msg of recentMessages) {
+              if (msg.id === "welcome") continue;
+              chatHistory.push({
+                role: msg.role === "user" ? "user" : "assistant",
+                content: msg.content,
+              });
+            }
+
+            replyText = await queryGeminiChat(trimmed, context, chatHistory);
           } else {
-            context = "No relevant uploaded documents were found.";
+            // Only return fallback when NO documents are found
+            console.log("[Retrieval Trace] No relevant documents found. Returning fallback response.");
+            replyText = "I couldn't find this information in your uploaded documents.";
           }
         }
-
-        console.log(`Context length: ${context.length}`);
-        console.log(`Groq request sent: true`);
-
-        // Format history for Groq API
-        const chatHistory: { role: "user" | "assistant"; content: string }[] = [];
-        const recentMessages = messages.slice(-6);
-        for (const msg of recentMessages) {
-          if (msg.id === "welcome") continue;
-          chatHistory.push({
-            role: msg.role === "user" ? "user" : "assistant",
-            content: msg.content,
-          });
-        }
-
-        const replyText = await queryGeminiChat(trimmed, context, chatHistory);
 
         const assistantMessage: ChatMessage = {
           id: `assistant-${Date.now()}`,
