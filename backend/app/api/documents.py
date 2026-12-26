@@ -14,7 +14,7 @@ from app.schemas import DocumentItem, DocumentListResponse, DocumentUploadRespon
 from app.services.document_processor import process_uploaded_file
 from app.services.redis_client import cache_delete_pattern
 from app.services.search import index_document, search_documents_as_items
-from app.utils.helpers import document_to_item, sanitize_folder_name
+from app.utils.helpers import derive_directory_path, document_to_item, sanitize_folder_name
 
 router = APIRouter(prefix="/api/documents", tags=["Documents"])
 settings = get_settings()
@@ -30,6 +30,11 @@ ALLOWED_EXTENSIONS = {
 async def upload_document(
     file: UploadFile = File(...),
     folder: str = Form(default="Uploads"),
+    relative_path: str | None = Form(default=None),
+    directory_path: str | None = Form(default=None),
+    source: str = Form(default="upload"),
+    sync_folder_id: str | None = Form(default=None),
+    content_hash: str | None = Form(default=None),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -44,12 +49,42 @@ async def upload_document(
             detail=f"File type not supported. Allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}",
         )
 
+    parsed_folder_id: uuid.UUID | None = None
+    if sync_folder_id:
+        try:
+            parsed_folder_id = uuid.UUID(sync_folder_id)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid sync_folder_id")
+
+    clean_folder = sanitize_folder_name(folder)
+    clean_rel = (relative_path or original_name).replace("\\", "/").strip("/") or original_name
+    clean_source = "folder_scan" if source == "folder_scan" else "upload"
+    resolved_directory = (directory_path or "").strip() or derive_directory_path(
+        clean_folder, clean_rel, clean_source
+    )
+
+    existing_doc: Document | None = None
+    if parsed_folder_id and clean_source == "folder_scan":
+        existing_doc = (
+            db.query(Document)
+            .filter(
+                Document.user_id == current_user.id,
+                Document.sync_folder_id == parsed_folder_id,
+                Document.relative_path == clean_rel,
+            )
+            .first()
+        )
+        if existing_doc and content_hash and existing_doc.content_hash == content_hash and existing_doc.indexed:
+            return DocumentUploadResponse(
+                message="Document unchanged; skipped re-indexing",
+                document=DocumentItem(**document_to_item(existing_doc)),
+            )
+
     # Read up to max_upload_bytes + 1 so oversized payloads are rejected without buffering arbitrarily large files
     content = await file.read(settings.max_upload_bytes + 1)
     if len(content) > settings.max_upload_bytes:
         raise HTTPException(status_code=400, detail=f"File too large. Max {settings.max_upload_size_mb}MB")
 
-    clean_folder = sanitize_folder_name(folder)
     user_dir = settings.upload_path / str(current_user.id)
     user_dir.mkdir(parents=True, exist_ok=True)
 
@@ -57,28 +92,65 @@ async def upload_document(
     file_path = user_dir / safe_name
     file_path.write_bytes(content)
 
-    processed = process_uploaded_file(file_path, original_name, file.content_type, folder=clean_folder)
-
-    document = Document(
-        user_id=current_user.id,
-        name=original_name,
-        file_type=processed["file_type"],
-        folder=clean_folder,
-        relative_path=original_name,
-        source="upload",
-        file_path=str(file_path),
-        file_size=len(content),
-        summary=processed["summary"],
-        tags=processed["tags"],
-        content_text=processed["content_text"],
-        content_hash=processed["content_hash"],
-        extraction_status=processed["extraction_status"],
-        synced=True,
-        indexed=False,
+    processed = process_uploaded_file(
+        file_path,
+        original_name,
+        file.content_type,
+        folder=f"{clean_folder}/{clean_rel}",
     )
-    db.add(document)
-    db.commit()
-    db.refresh(document)
+    effective_hash = content_hash or processed["content_hash"]
+
+    if existing_doc:
+        # Remove old server copy if it lived in UPLOAD_DIR
+        try:
+            old_path = Path(existing_doc.file_path).resolve()
+            old_path.relative_to(settings.upload_path.resolve())
+            if old_path.exists():
+                old_path.unlink()
+        except Exception:
+            pass
+
+        existing_doc.name = original_name
+        existing_doc.file_type = processed["file_type"]
+        existing_doc.folder = clean_folder
+        existing_doc.relative_path = clean_rel
+        existing_doc.directory_path = resolved_directory
+        existing_doc.source = clean_source
+        existing_doc.file_path = str(file_path)
+        existing_doc.file_size = len(content)
+        existing_doc.summary = processed["summary"]
+        existing_doc.tags = processed["tags"]
+        existing_doc.content_text = processed["content_text"]
+        existing_doc.content_hash = effective_hash
+        existing_doc.extraction_status = processed["extraction_status"]
+        existing_doc.synced = True
+        existing_doc.indexed = False
+        document = existing_doc
+        db.commit()
+        db.refresh(document)
+    else:
+        document = Document(
+            user_id=current_user.id,
+            sync_folder_id=parsed_folder_id,
+            name=original_name,
+            file_type=processed["file_type"],
+            folder=clean_folder,
+            relative_path=clean_rel,
+            directory_path=resolved_directory,
+            source=clean_source,
+            file_path=str(file_path),
+            file_size=len(content),
+            summary=processed["summary"],
+            tags=processed["tags"],
+            content_text=processed["content_text"],
+            content_hash=effective_hash,
+            extraction_status=processed["extraction_status"],
+            synced=True,
+            indexed=False,
+        )
+        db.add(document)
+        db.commit()
+        db.refresh(document)
 
     index_document(db, document)
     cache_delete_pattern(f"docs:{current_user.id}:*")
@@ -109,13 +181,16 @@ def list_documents(
 
     if search:
         q = search.lower()
+        doc_by_id = {str(d.id): d for d in documents}
         items = [
             i for i in items
             if q in i["name"].lower()
             or q in i["summary"].lower()
+            or q in (i.get("directory") or "").lower()
             or q in (i.get("relativePath") or "").lower()
             or any(q in t or t in q for t in i["tags"])
             or q in i["folder"].lower()
+            or q in (doc_by_id[i["id"]].content_text or "").lower()
         ]
 
     return DocumentListResponse(documents=[DocumentItem(**i) for i in items], total=len(items))
@@ -163,17 +238,16 @@ def delete_document(
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
 
-    # Safety: only unlink server-managed upload copies; never delete user's original files inside scanned folders
-    if getattr(doc, "source", "upload") != "folder_scan":
-        file_path = Path(doc.file_path)
-        upload_root = settings.upload_path.resolve()
-        try:
-            resolved = file_path.resolve()
-            resolved.relative_to(upload_root)
-            if resolved.exists():
-                resolved.unlink()
-        except ValueError:
-            pass
+    # Safety: only unlink server-managed copies inside upload_root; never touch original user disk files
+    file_path = Path(doc.file_path)
+    upload_root = settings.upload_path.resolve()
+    try:
+        resolved = file_path.resolve()
+        resolved.relative_to(upload_root)
+        if resolved.exists():
+            resolved.unlink()
+    except ValueError:
+        pass
 
     db.delete(doc)
     db.commit()

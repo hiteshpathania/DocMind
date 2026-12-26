@@ -13,12 +13,21 @@ import {
   View,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as FileSystem from "expo-file-system";
 import { SyncFolderCard } from "@/components/SyncFolderCard";
-import { BACKEND_API_URL, GROQ_MODEL } from "@/constants/config";
+import { GROQ_MODEL } from "@/constants/config";
 import { colors, radius, spacing } from "@/constants/theme";
 import { ScanProgress, SyncFolder } from "@/constants/types";
+import {
+  checkBackendHealth,
+  deleteBackendSyncFolder,
+  fetchBackendDocuments,
+  fetchBackendSyncStatus,
+  getEffectiveBackendUrl,
+  isBackendOnline,
+  rescanServerFolder,
+  resetBackendDatabase,
+} from "@/services/api";
 import {
   addAndScanPermissionedFolder,
   removePermissionedFolder,
@@ -27,10 +36,13 @@ import {
 } from "@/utils/folderScanner";
 import { isGeminiKeyConfigured } from "@/utils/gemini";
 import {
+  clearAllLocalData,
   DOCUMENTS_DIR,
   formatBytes,
   getStoredDocuments,
   getStoredSyncFolders,
+  saveStoredDocuments,
+  saveStoredSyncFolders,
 } from "@/utils/storage";
 
 export default function SyncScreen() {
@@ -39,16 +51,58 @@ export default function SyncScreen() {
   const [extractedCount, setExtractedCount] = useState(0);
   const [totalSize, setTotalSize] = useState("0 B");
   const [apiKeyStatus, setApiKeyStatus] = useState(false);
+  const [backendConnected, setBackendConnected] = useState(false);
+  const [backendUrl, setBackendUrl] = useState("");
   const [isScanningAll, setIsScanningAll] = useState(false);
   const [scanningFolderId, setScanningFolderId] = useState<string | null>(null);
   const [scanProgress, setScanProgress] = useState<ScanProgress | null>(null);
 
   const loadStats = useCallback(async () => {
     try {
-      const [docs, storedFolders] = await Promise.all([
+      const [localDocs, localFolders, health] = await Promise.all([
         getStoredDocuments(),
         getStoredSyncFolders(),
+        checkBackendHealth(),
       ]);
+
+      let docs = localDocs;
+      let storedFolders = localFolders;
+      const connected = Boolean(health);
+      setBackendConnected(connected);
+      setBackendUrl(getEffectiveBackendUrl());
+
+      if (connected) {
+        try {
+          const [backendDocs, syncStatus] = await Promise.all([
+            fetchBackendDocuments(),
+            fetchBackendSyncStatus(),
+          ]);
+          const localUriById = new Map(localDocs.map((d) => [d.id, d.localUri]));
+          const sizeBytesById = new Map(localDocs.map((d) => [d.id, d.sizeBytes]));
+          const mergedBackend = backendDocs.map((d) => ({
+            ...d,
+            localUri: localUriById.get(d.id) || d.localUri,
+            sizeBytes: sizeBytesById.get(d.id) ?? d.sizeBytes,
+          }));
+          const backendIds = new Set(mergedBackend.map((d) => d.id));
+          const offlineDocs = localDocs.filter(
+            (d) => (d.id.startsWith("doc_") || d.id.startsWith("scan_")) && !backendIds.has(d.id)
+          );
+          docs = [...mergedBackend, ...offlineDocs];
+
+          const backendFolderIds = new Set(syncStatus.folders.map((f) => f.id));
+          const offlineFolders = localFolders.filter(
+            (f) => f.id.startsWith("folder_") && !backendFolderIds.has(f.id)
+          );
+          storedFolders = [...syncStatus.folders, ...offlineFolders];
+
+          await saveStoredDocuments(docs);
+          await saveStoredSyncFolders(storedFolders);
+        } catch {
+          // Keep local cache on transient error
+        }
+      }
+
       setDocCount(docs.length);
       setExtractedCount(
         docs.filter((d) => d.extractionStatus !== "metadata_only" && d.extractionStatus !== "error")
@@ -70,9 +124,11 @@ export default function SyncScreen() {
           }
         }
       }
-      // Also include tracked byte sizes from scanned permissioned folders
       for (const d of docs) {
-        if (d.source === "folder_scan" && typeof d.sizeBytes === "number") {
+        if (
+          (Platform.OS === "web" || d.source === "folder_scan") &&
+          typeof d.sizeBytes === "number"
+        ) {
           bytes += d.sizeBytes;
         }
       }
@@ -136,9 +192,18 @@ export default function SyncScreen() {
     setScanProgress(null);
 
     try {
-      const result = await rescanPermissionedFolder(folder.id, (progress) => {
-        setScanProgress(progress);
-      });
+      const isServerFolder =
+        folder.platform === "server" ||
+        (!folder.platform &&
+          !folder.path.startsWith("content://") &&
+          !folder.path.startsWith("ios://") &&
+          !folder.path.startsWith("/"));
+
+      const result = isServerFolder
+        ? await rescanServerFolder(folder.id)
+        : await rescanPermissionedFolder(folder.id, (progress) => {
+            setScanProgress(progress);
+          });
       await loadStats();
       notify(
         "Re-scan Complete",
@@ -191,6 +256,9 @@ export default function SyncScreen() {
 
   const handleRemoveFolder = (folder: SyncFolder) => {
     const performRemove = async () => {
+      if (!folder.id.startsWith("folder_") && (await isBackendOnline())) {
+        await deleteBackendSyncFolder(folder.id).catch(() => {});
+      }
       await removePermissionedFolder(folder.id, true);
       await loadStats();
     };
@@ -219,14 +287,11 @@ export default function SyncScreen() {
   const handleClearData = async () => {
     const clearAll = async () => {
       try {
-        if (Platform.OS !== "web") {
-          const dirInfo = await FileSystem.getInfoAsync(DOCUMENTS_DIR);
-          if (dirInfo.exists) {
-            await FileSystem.deleteAsync(DOCUMENTS_DIR, { idempotent: true });
-          }
+        if (await isBackendOnline()) {
+          await resetBackendDatabase().catch(() => {});
         }
-        await AsyncStorage.clear();
-        notify("Success", "All local index data and chat history have been cleared!");
+        await clearAllLocalData();
+        notify("Success", "All database, index data, and chat history have been cleared!");
         loadStats();
       } catch {
         notify("Error", "Failed to clear data.");
@@ -277,14 +342,23 @@ export default function SyncScreen() {
               <Ionicons name="shield-checkmark" size={24} color={colors.primary} />
             </View>
             <View style={[styles.badge, styles.badgeOnline]}>
-              <View style={[styles.badgeDot, { backgroundColor: colors.accent }]} />
+              <View
+                style={[
+                  styles.badgeDot,
+                  { backgroundColor: backendConnected ? colors.accent : colors.warning },
+                ]}
+              />
               <Text style={styles.badgeLabel}>
-                {BACKEND_API_URL ? "Server + Local" : "Permissioned Local"}
+                {backendConnected ? "SQLite RAG DB Connected" : "Local Fallback Mode"}
               </Text>
             </View>
           </View>
           <Text style={styles.serverUrl}>
-            {BACKEND_API_URL || "On-Device Recursive Scanner (Zero Unauthorized Access)"}
+            {backendConnected
+              ? `${backendUrl} • SQLite + Chunk/Keyword RAG`
+              : backendUrl
+                ? `Backend unreachable (${backendUrl}) — using local browser storage`
+                : "On-Device Recursive Scanner (No Backend URL Set)"}
           </Text>
           <View style={styles.serverStats}>
             <View style={styles.stat}>

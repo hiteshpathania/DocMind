@@ -19,14 +19,20 @@ import * as Sharing from "expo-sharing";
 import { DocumentCard } from "@/components/DocumentCard";
 import { colors, radius, spacing } from "@/constants/theme";
 import { DocumentItem, ScanProgress, SyncFolder } from "@/constants/types";
+import {
+  deleteBackendDocument,
+  fetchBackendDocuments,
+  fetchBackendSyncStatus,
+  getBackendDocumentFileUrl,
+  isBackendOnline,
+  uploadFileToBackend,
+} from "@/services/api";
 import { addAndScanPermissionedFolder } from "@/utils/folderScanner";
 import { detectDocType, parseDocument } from "@/utils/parser";
-import { searchDocuments } from "@/utils/search";
 import {
   deleteDocumentFullText,
   deleteLocalFile,
   formatBytes,
-  getAllFullTextsForDocs,
   getStoredDocuments,
   getStoredSyncFolders,
   openLocalDocument,
@@ -34,6 +40,8 @@ import {
   saveStoredDocuments,
   setDocumentFullText,
 } from "@/utils/storage";
+
+const MAX_UPLOAD_PARSE_BYTES = 15 * 1024 * 1024;
 
 type FilterType = "all" | DocumentItem["type"];
 
@@ -62,12 +70,50 @@ export default function DocumentsScreen() {
   const loadDocuments = useCallback(async (showLoading = true) => {
     if (showLoading) setLoading(true);
     try {
-      const [docs, storedFolders] = await Promise.all([
+      const [localDocs, localFolders, online] = await Promise.all([
         getStoredDocuments(),
         getStoredSyncFolders(),
+        isBackendOnline(),
       ]);
-      setDocuments(docs);
-      setFolders(storedFolders);
+
+      if (online) {
+        try {
+          const [backendDocs, syncStatus] = await Promise.all([
+            fetchBackendDocuments(),
+            fetchBackendSyncStatus(),
+          ]);
+
+          const localUriById = new Map(localDocs.map((d) => [d.id, d.localUri]));
+          const sizeBytesById = new Map(localDocs.map((d) => [d.id, d.sizeBytes]));
+          const mergedBackendDocs = backendDocs.map((d) => ({
+            ...d,
+            localUri: localUriById.get(d.id) || d.localUri,
+            sizeBytes: sizeBytesById.get(d.id) ?? d.sizeBytes,
+          }));
+          const backendIds = new Set(mergedBackendDocs.map((d) => d.id));
+          const offlineOnlyDocs = localDocs.filter(
+            (d) => (d.id.startsWith("doc_") || d.id.startsWith("scan_")) && !backendIds.has(d.id)
+          );
+          const combinedDocs = [...mergedBackendDocs, ...offlineOnlyDocs];
+
+          const backendFolderIds = new Set(syncStatus.folders.map((f) => f.id));
+          const offlineFolders = localFolders.filter(
+            (f) => f.id.startsWith("folder_") && !backendFolderIds.has(f.id)
+          );
+          const combinedFolders = [...syncStatus.folders, ...offlineFolders];
+
+          await saveStoredDocuments(combinedDocs);
+          await saveStoredSyncFolders(combinedFolders);
+          setDocuments(combinedDocs);
+          setFolders(combinedFolders);
+          return;
+        } catch (backendErr) {
+          console.warn("[Documents] Backend sync failed, showing local cache:", backendErr);
+        }
+      }
+
+      setDocuments(localDocs);
+      setFolders(localFolders);
     } catch (e) {
       console.error("Error loading documents:", e);
     } finally {
@@ -106,6 +152,18 @@ export default function DocumentsScreen() {
       });
       if (!result) return;
 
+      if (result.added > 0 || result.updated > 0) {
+        if (selectedFolder !== "all" && selectedFolder !== result.folder.id) {
+          setSelectedFolder("all");
+        }
+        if (filter !== "all") {
+          setFilter("all");
+        }
+        if (search.trim()) {
+          setSearch("");
+        }
+      }
+
       await loadDocuments(false);
       notify(
         "Folder Scan Complete",
@@ -125,6 +183,10 @@ export default function DocumentsScreen() {
   };
 
   const handleUpload = async () => {
+    if (isUploading || isScanning) return;
+    let savedLocalUri: string | null = null;
+    const docId = `doc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+
     try {
       console.log("[Upload] Launching Document Picker...");
       const res = await DocumentPicker.getDocumentAsync({
@@ -146,46 +208,131 @@ export default function DocumentsScreen() {
 
       setIsUploading(true);
       const asset = res.assets[0];
-      const docType = detectDocType(asset.name);
+      const fileName = asset.name || "document";
+      const fileSizeBytes = asset.size || 0;
+      const docType = detectDocType(fileName);
 
-      const localUri = await saveFileLocally(asset);
-      const parsed = await parseDocument(localUri, asset.name, `Local/${asset.name}`);
+      if (await isBackendOnline()) {
+        const backendDoc = await uploadFileToBackend({
+          file: asset.file,
+          uri: asset.uri,
+          name: fileName,
+          mimeType: asset.mimeType,
+          folder: "Local",
+          relativePath: fileName,
+          directoryPath: "Local",
+          source: "upload",
+        });
+
+        try {
+          savedLocalUri = await saveFileLocally(asset, backendDoc.id);
+        } catch {
+          savedLocalUri = null;
+        }
+
+        const mergedDoc: DocumentItem = {
+          ...backendDoc,
+          sizeBytes: fileSizeBytes,
+          localUri: savedLocalUri || getBackendDocumentFileUrl(backendDoc.id),
+        };
+
+        const currentDocs = await getStoredDocuments();
+        const updatedDocs = [mergedDoc, ...currentDocs.filter((d) => d.id !== mergedDoc.id)];
+        await saveStoredDocuments(updatedDocs);
+
+        if (selectedFolder !== "all" && selectedFolder !== "local") {
+          setSelectedFolder("all");
+        }
+        if (filter !== "all" && filter !== mergedDoc.type) {
+          setFilter("all");
+        }
+        if (search.trim()) {
+          const q = search.toLowerCase().trim();
+          const matchesSearch =
+            mergedDoc.name.toLowerCase().includes(q) ||
+            mergedDoc.summary.toLowerCase().includes(q) ||
+            mergedDoc.tags.some((t) => t.toLowerCase().includes(q));
+          if (!matchesSearch) {
+            setSearch("");
+          }
+        }
+
+        setDocuments(updatedDocs);
+        const kwPreview =
+          mergedDoc.tags && mergedDoc.tags.length > 0
+            ? `\nKeywords: ${mergedDoc.tags.slice(0, 6).join(", ")}`
+            : "";
+        const statusMsg =
+          mergedDoc.extractionStatus === "metadata_only"
+            ? `${fileName} added to database (metadata only — configure GROQ_API_KEY or OPENAI_API_KEY for image/scan OCR).`
+            : `${fileName} extracted and indexed into RAG database!${kwPreview}`;
+        notify("Document Added", statusMsg);
+        return;
+      }
+
+      savedLocalUri = await saveFileLocally(asset, docId);
+      const parsed =
+        fileSizeBytes > MAX_UPLOAD_PARSE_BYTES
+          ? {
+              text: `Large file: ${fileName} (${formatBytes(fileSizeBytes)}). Indexed by metadata.`,
+              summary: `Large file (${formatBytes(fileSizeBytes)}) — indexed by metadata.`,
+              tags: [docType, "local", "large"],
+              extractionStatus: "metadata_only" as const,
+              extractionNote: `Exceeded ${formatBytes(MAX_UPLOAD_PARSE_BYTES)} local parsing limit.`,
+            }
+          : await parseDocument(savedLocalUri, fileName, `Local/${fileName}`);
 
       const newDoc: DocumentItem = {
-        id: `doc_${Date.now()}`,
-        name: asset.name,
+        id: docId,
+        name: fileName,
         type: docType,
         folder: "Local",
-        relativePath: asset.name,
+        relativePath: fileName,
         source: "upload",
-        size: formatBytes(asset.size || 0),
-        sizeBytes: asset.size || 0,
+        size: formatBytes(fileSizeBytes),
+        sizeBytes: fileSizeBytes,
         modifiedAt: new Date().toISOString().split("T")[0],
         summary: parsed.summary,
         tags: parsed.tags,
         synced: true,
-        localUri,
+        localUri: savedLocalUri,
         extractionStatus: parsed.extractionStatus,
         extractionNote: parsed.extractionNote,
       };
 
       const currentDocs = await getStoredDocuments();
       const updatedDocs = [newDoc, ...currentDocs];
-      await saveStoredDocuments(updatedDocs);
       await setDocumentFullText(newDoc.id, parsed.text);
+      await saveStoredDocuments(updatedDocs);
 
-      // Quick sanity verification using static searchDocuments import
-      const fullTexts = await getAllFullTextsForDocs(updatedDocs);
-      const testSearch = searchDocuments(updatedDocs, asset.name.split(".")[0], fullTexts);
-      console.log(`[Upload] Search check hits: ${testSearch.filter((r) => r.score > 0).length}`);
+      if (selectedFolder !== "all" && selectedFolder !== "local") {
+        setSelectedFolder("all");
+      }
+      if (filter !== "all" && filter !== docType) {
+        setFilter("all");
+      }
+      if (search.trim()) {
+        const q = search.toLowerCase().trim();
+        const matchesSearch =
+          newDoc.name.toLowerCase().includes(q) ||
+          newDoc.summary.toLowerCase().includes(q) ||
+          newDoc.tags.some((t) => t.toLowerCase().includes(q));
+        if (!matchesSearch) {
+          setSearch("");
+        }
+      }
 
       setDocuments(updatedDocs);
       const statusMsg =
         parsed.extractionStatus === "metadata_only"
-          ? `${asset.name} added (metadata only — ${parsed.extractionNote || "no extractable text"}).`
-          : `${asset.name} is indexed and ready!`;
+          ? `${fileName} added (metadata only — ${parsed.extractionNote || "no extractable text"}).`
+          : `${fileName} is indexed and ready!`;
       notify("Document Added", statusMsg);
     } catch (error) {
+      if (savedLocalUri) {
+        await deleteLocalFile(savedLocalUri).catch(() => {});
+      }
+      await deleteDocumentFullText(docId).catch(() => {});
       console.error("[Upload] Failure:", error);
       notify("Upload Failed", error instanceof Error ? error.message : "Unknown error occurred");
     } finally {
@@ -194,32 +341,34 @@ export default function DocumentsScreen() {
   };
 
   const handleOpenDocument = async (doc: DocumentItem) => {
-    await openLocalDocument(doc.localUri || "", doc.name);
+    const uri = doc.localUri || getBackendDocumentFileUrl(doc.id);
+    await openLocalDocument(uri, doc.name);
   };
 
   const handleDownloadDocument = async (doc: DocumentItem) => {
-    if (!doc.localUri) {
+    const uri = doc.localUri || getBackendDocumentFileUrl(doc.id);
+    if (!uri) {
       notify(
         "File Preview Unavailable",
-        `This entry was indexed from "${doc.folder}/${doc.relativePath || doc.name}". Re-open it from the original folder on your device.`
+        `This entry was indexed from "${doc.directory || doc.folder}". Re-open it from the original folder on your device.`
       );
       return;
     }
 
-    if (Platform.OS === "web") {
-      await openLocalDocument(doc.localUri, doc.name);
+    if (Platform.OS === "web" || uri.startsWith("http://") || uri.startsWith("https://")) {
+      await openLocalDocument(uri, doc.name);
       return;
     }
 
     try {
       const canShare = await Sharing.isAvailableAsync();
       if (!canShare) {
-        await openLocalDocument(doc.localUri, doc.name);
+        await openLocalDocument(uri, doc.name);
         return;
       }
-      await Sharing.shareAsync(doc.localUri);
+      await Sharing.shareAsync(uri);
     } catch {
-      await openLocalDocument(doc.localUri, doc.name);
+      await openLocalDocument(uri, doc.name);
     }
   };
 
@@ -231,8 +380,12 @@ export default function DocumentsScreen() {
 
     const performDelete = async () => {
       try {
+        if (!doc.id.startsWith("doc_") && !doc.id.startsWith("scan_") && (await isBackendOnline())) {
+          await deleteBackendDocument(doc.id);
+        }
+
         // Only delete copied local files for manual uploads — never delete user's original files inside permissioned folders
-        if (!isScanned && doc.localUri) {
+        if (!isScanned && doc.localUri && !doc.localUri.startsWith("http")) {
           await deleteLocalFile(doc.localUri);
         }
 

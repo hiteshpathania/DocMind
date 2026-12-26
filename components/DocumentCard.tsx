@@ -40,9 +40,14 @@ export function DocumentCard({
   onDownload,
   onDelete,
 }: DocumentCardProps) {
-  const locationLabel = document.relativePath
-    ? `${document.folder}/${document.relativePath}`
-    : document.folder;
+  const rel = document.relativePath || "";
+  const parentRel = rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/")) : "";
+  const directoryLabel =
+    document.directory || (parentRel ? `${document.folder}/${parentRel}` : document.folder);
+  const displayTags = (document.matchedKeywords && document.matchedKeywords.length > 0
+    ? document.matchedKeywords
+    : document.tags || []
+  ).slice(0, 4);
 
   return (
     <View style={[styles.card, compact && styles.cardCompact]}>
@@ -54,13 +59,23 @@ export function DocumentCard({
           <Text style={styles.name} numberOfLines={1}>
             {document.name}
           </Text>
-          {!compact && <Text style={styles.summary} numberOfLines={2}>{document.summary}</Text>}
+          {!compact && (
+            <Text style={styles.summary} numberOfLines={2}>
+              {document.matchedSnippet || document.summary}
+            </Text>
+          )}
           <View style={styles.meta}>
             <Text style={[styles.metaText, styles.pathText]} numberOfLines={1}>
-              {locationLabel}
+              {directoryLabel}
             </Text>
             <Text style={styles.dot}>•</Text>
             <Text style={styles.metaText}>{document.size}</Text>
+            {document.extractionStatus === "extracted" && (
+              <>
+                <Text style={styles.dot}>•</Text>
+                <Text style={styles.extractedBadge}>Indexed</Text>
+              </>
+            )}
             {document.extractionStatus === "metadata_only" && (
               <>
                 <Text style={styles.dot}>•</Text>
@@ -80,6 +95,15 @@ export function DocumentCard({
               </>
             )}
           </View>
+          {!compact && displayTags.length > 0 && (
+            <View style={styles.tagsRow}>
+              {displayTags.map((tag) => (
+                <View key={tag} style={styles.tagChip}>
+                  <Text style={styles.tagText}>#{tag}</Text>
+                </View>
+              ))}
+            </View>
+          )}
         </View>
         {compact && <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />}
       </View>
@@ -167,6 +191,11 @@ const styles = StyleSheet.create({
     color: colors.textMuted,
     fontSize: 12,
   },
+  extractedBadge: {
+    color: colors.accent,
+    fontSize: 12,
+    fontWeight: "600",
+  },
   pending: {
     color: colors.warning,
     fontSize: 12,
@@ -174,6 +203,23 @@ const styles = StyleSheet.create({
   errorBadge: {
     color: colors.error,
     fontSize: 12,
+  },
+  tagsRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 6,
+    marginTop: 4,
+  },
+  tagChip: {
+    backgroundColor: `${colors.primary}16`,
+    borderRadius: radius.full,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+  },
+  tagText: {
+    color: colors.primary,
+    fontSize: 11,
+    fontWeight: "500",
   },
   actionsRow: {
     flexDirection: "row",

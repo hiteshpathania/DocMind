@@ -44,6 +44,7 @@ class DocumentItem(BaseModel):
     name: str
     type: DocumentType
     folder: str
+    directory: str | None = None
     folderId: str | None = None
     relativePath: str | None = None
     source: Literal["upload", "folder_scan"] | None = None
@@ -53,6 +54,8 @@ class DocumentItem(BaseModel):
     tags: list[str]
     synced: bool
     extractionStatus: Literal["extracted", "partial", "metadata_only", "error"] | None = None
+    matchedSnippet: str | None = None
+    matchedKeywords: list[str] | None = None
 
 
 class DocumentUploadResponse(BaseModel):
@@ -103,6 +106,19 @@ class SyncFolderCreate(BaseModel):
     path: str = Field(min_length=1, max_length=1024)
     recursive: bool = True
     scan_now: bool = True
+
+
+class ClientSyncFolderCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    path: str = Field(min_length=1, max_length=1024)
+    recursive: bool = True
+
+
+class ClientPruneRequest(BaseModel):
+    keep_relative_paths: list[str] = Field(default_factory=list)
+    subfolder_count: int = 0
+    skipped_count: int = 0
+    errors: list[str] = Field(default_factory=list)
 
 
 class SyncFolderItem(BaseModel):

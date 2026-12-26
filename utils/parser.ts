@@ -1,6 +1,7 @@
 import JSZip from "jszip";
+import { GROQ_API_KEY } from "@/constants/config";
 import { DocumentType, ExtractionStatus } from "@/constants/types";
-import { readFileContent, decodeBase64 } from "./storage";
+import { readFileContent } from "./storage";
 
 export interface ParsedDocument {
   text: string;
@@ -9,6 +10,9 @@ export interface ParsedDocument {
   extractionStatus: ExtractionStatus;
   extractionNote?: string;
 }
+
+const GROQ_VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct";
+const GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions";
 
 export const SUPPORTED_EXTENSIONS = new Set([
   "pdf",
@@ -40,6 +44,7 @@ const TAG_STOP_WORDS = new Set([
   "before", "under", "between", "through", "during", "without", "because",
   "being", "does", "done", "each", "file", "files", "document", "documents",
   "locally", "indexed", "stored", "contents", "page", "pages", "http", "https",
+  "metadata", "extracted", "image", "upload", "uploads", "local", "true", "false",
 ]);
 
 export const detectDocType = (filename: string): DocumentType => {
@@ -75,14 +80,33 @@ const decodePdfEscapes = (str: string): string => {
     .replace(/\\n/g, "\n")
     .replace(/\\r/g, " ")
     .replace(/\\t/g, " ")
+    .replace(/\\b/g, "")
+    .replace(/\\f/g, " ")
     .replace(/\\\(/g, "(")
     .replace(/\\\)/g, ")")
-    .replace(/\\\\/g, "\\");
+    .replace(/\\\\/g, "\\")
+    .replace(/\\([0-7]{1,3})/g, (_, oct) => {
+      const code = parseInt(oct, 8);
+      return code >= 32 && code <= 126 ? String.fromCharCode(code) : " ";
+    });
 };
 
 const decodePdfHexString = (hex: string): string => {
   const clean = hex.replace(/[^0-9a-fA-F]/g, "");
   if (clean.length < 2) return "";
+
+  // UTF-16BE BOM: FEFF
+  if (clean.toUpperCase().startsWith("FEFF") && clean.length >= 8) {
+    let out = "";
+    for (let i = 4; i + 3 < clean.length; i += 4) {
+      const code = parseInt(clean.slice(i, i + 4), 16);
+      if (code >= 32 && code <= 0xffff) {
+        out += String.fromCharCode(code);
+      }
+    }
+    return out;
+  }
+
   let out = "";
   for (let i = 0; i + 1 < clean.length; i += 2) {
     const code = parseInt(clean.slice(i, i + 2), 16);
@@ -95,64 +119,151 @@ const decodePdfHexString = (hex: string): string => {
   return out;
 };
 
+const base64ToUint8Array = (base64: string): Uint8Array => {
+  const clean = base64.replace(/\s+/g, "");
+  if (typeof atob === "function") {
+    const binary = atob(clean);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes;
+  }
+  if (typeof Buffer !== "undefined") {
+    return new Uint8Array(Buffer.from(clean, "base64"));
+  }
+  return new Uint8Array(0);
+};
+
+const uint8ArrayToLatin1 = (bytes: Uint8Array): string => {
+  // Process in chunks to avoid call-stack limits on large streams
+  const chunkSize = 0x8000;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    parts.push(String.fromCharCode(...bytes.subarray(i, i + chunkSize)));
+  }
+  return parts.join("");
+};
+
+const extractTextOperatorsFromStream = (content: string): string[] => {
+  const textBlocks: string[] = [];
+  const btMatches = content.match(/\bBT\b[\s\S]*?\bET\b/g);
+  if (!btMatches) return textBlocks;
+
+  for (const block of btMatches) {
+    const tjMatches = block.match(/\((?:\\.|[^\\()])*\)\s*(?:Tj|'|")/g);
+    if (tjMatches) {
+      for (const tj of tjMatches) {
+        const raw = tj.replace(/^\(|\)\s*(?:Tj|'|")$/g, "");
+        const decoded = decodePdfEscapes(raw).trim();
+        if (decoded) textBlocks.push(decoded);
+      }
+    }
+
+    const hexTjMatches = block.match(/<[0-9a-fA-F\s]+>\s*(?:Tj|'|")/g);
+    if (hexTjMatches) {
+      for (const htj of hexTjMatches) {
+        const decoded = decodePdfHexString(htj).trim();
+        if (decoded) textBlocks.push(decoded);
+      }
+    }
+
+    const arrayTjMatches = block.match(/\[[\s\S]*?\]\s*TJ/g);
+    if (arrayTjMatches) {
+      for (const arrayTj of arrayTjMatches) {
+        const parts: string[] = [];
+        const tokenRegex = /\((?:\\.|[^\\()])*\)|<[0-9a-fA-F\s]+>/g;
+        let m: RegExpExecArray | null;
+        while ((m = tokenRegex.exec(arrayTj)) !== null) {
+          const token = m[0];
+          if (token.startsWith("(")) {
+            parts.push(decodePdfEscapes(token.slice(1, -1)));
+          } else {
+            parts.push(decodePdfHexString(token.slice(1, -1)));
+          }
+        }
+        const joined = parts.join("").trim();
+        if (joined) textBlocks.push(joined);
+      }
+    }
+  }
+  return textBlocks;
+};
+
+const inflatePdfBytes = async (compressed: Uint8Array): Promise<string | null> => {
+  if (typeof DecompressionStream === "undefined") return null;
+  for (const format of ["deflate", "deflate-raw"] as const) {
+    try {
+      const ds = new DecompressionStream(format);
+      const stream = new Blob([compressed as unknown as BlobPart]).stream().pipeThrough(ds);
+      const buf = await new Response(stream).arrayBuffer();
+      return uint8ArrayToLatin1(new Uint8Array(buf));
+    } catch {
+      // Try next zlib framing format
+    }
+  }
+  return null;
+};
+
 export const extractPdfTextFromBase64 = (
   base64: string
 ): { text: string; compressedStreams: number } => {
   try {
-    const binary = decodeBase64(base64);
+    const bytes = base64ToUint8Array(base64);
+    const binary = uint8ArrayToLatin1(bytes);
     const compressedStreams = (binary.match(/\/FlateDecode\b/g) || []).length;
-    const textBlocks: string[] = [];
-
-    // PDF text objects use BT ... ET operators (not /BT ... /ET)
-    const btMatches = binary.match(/\bBT\b[\s\S]*?\bET\b/g);
-    if (btMatches) {
-      for (const block of btMatches) {
-        // Literal string Tj operators: (Hello) Tj
-        const tjMatches = block.match(/\((?:\\.|[^\\()])*\)\s*Tj/g);
-        if (tjMatches) {
-          for (const tj of tjMatches) {
-            const raw = tj.replace(/^\(|\)\s*Tj$/g, "");
-            const decoded = decodePdfEscapes(raw).trim();
-            if (decoded) textBlocks.push(decoded);
-          }
-        }
-
-        // Hex string Tj operators: <48656c6c6f> Tj
-        const hexTjMatches = block.match(/<[0-9a-fA-F\s]+>\s*Tj/g);
-        if (hexTjMatches) {
-          for (const htj of hexTjMatches) {
-            const decoded = decodePdfHexString(htj).trim();
-            if (decoded) textBlocks.push(decoded);
-          }
-        }
-
-        // Array TJ operators: [(Hel) -20 (lo)] TJ
-        const arrayTjMatches = block.match(/\[[\s\S]*?\]\s*TJ/g);
-        if (arrayTjMatches) {
-          for (const arrayTj of arrayTjMatches) {
-            const parts: string[] = [];
-            const tokenRegex = /\((?:\\.|[^\\()])*\)|<[0-9a-fA-F\s]+>/g;
-            let m: RegExpExecArray | null;
-            while ((m = tokenRegex.exec(arrayTj)) !== null) {
-              const token = m[0];
-              if (token.startsWith("(")) {
-                parts.push(decodePdfEscapes(token.slice(1, -1)));
-              } else {
-                parts.push(decodePdfHexString(token.slice(1, -1)));
-              }
-            }
-            const joined = parts.join("").trim();
-            if (joined) textBlocks.push(joined);
-          }
-        }
-      }
-    }
-
+    const textBlocks = extractTextOperatorsFromStream(binary);
     const result = textBlocks.join(" ").replace(/\s+/g, " ").trim();
     return { text: result, compressedStreams };
   } catch (e) {
     console.warn("[Local Parser] PDF stream extraction warning:", e);
     return { text: "", compressedStreams: 0 };
+  }
+};
+
+export const extractPdfTextFromBase64Async = async (
+  base64: string
+): Promise<{ text: string; compressedStreams: number; decompressedStreams: number }> => {
+  try {
+    const bytes = base64ToUint8Array(base64);
+    const binary = uint8ArrayToLatin1(bytes);
+    const compressedStreams = (binary.match(/\/FlateDecode\b/g) || []).length;
+    const blocks = extractTextOperatorsFromStream(binary);
+    let decompressedStreams = 0;
+
+    // Decompress FlateDecode content streams using native browser/runtime DecompressionStream
+    if (compressedStreams > 0 && typeof DecompressionStream !== "undefined") {
+      const streamRegex = /<<([\s\S]*?)>>\s*stream\r?\n/g;
+      let match: RegExpExecArray | null;
+      while ((match = streamRegex.exec(binary)) !== null) {
+        const dict = match[1] || "";
+        if (!/\/FlateDecode\b/.test(dict)) continue;
+
+        const dataStart = match.index + match[0].length;
+        const endIdx = binary.indexOf("endstream", dataStart);
+        if (endIdx === -1) continue;
+
+        let dataEnd = endIdx;
+        if (dataEnd > dataStart && binary[dataEnd - 1] === "\n") dataEnd--;
+        if (dataEnd > dataStart && binary[dataEnd - 1] === "\r") dataEnd--;
+        if (dataEnd <= dataStart) continue;
+
+        const inflated = await inflatePdfBytes(bytes.subarray(dataStart, dataEnd));
+        if (inflated) {
+          decompressedStreams++;
+          const streamTexts = extractTextOperatorsFromStream(inflated);
+          if (streamTexts.length > 0) {
+            blocks.push(...streamTexts);
+          }
+        }
+      }
+    }
+
+    const result = blocks.join(" ").replace(/\s+/g, " ").trim();
+    return { text: result, compressedStreams, decompressedStreams };
+  } catch (e) {
+    console.warn("[Local Parser] Async PDF extraction warning:", e);
+    return { text: "", compressedStreams: 0, decompressedStreams: 0 };
   }
 };
 
@@ -165,22 +276,26 @@ export const generateLocalSummaryAndTags = (
   const cleanText = text.replace(/\s+/g, " ").trim();
   const summary =
     cleanText.length > 0
-      ? cleanText.slice(0, 200) + (cleanText.length > 200 ? "..." : "")
+      ? cleanText.slice(0, 220) + (cleanText.length > 220 ? "..." : "")
       : `${docType.toUpperCase()} file: ${filename}.`;
 
   const words = cleanText
     .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/[^a-z0-9\s_-]/g, " ")
     .split(/\s+/)
-    .filter((w) => w.length > 2 && !TAG_STOP_WORDS.has(w) && !/^\d+$/.test(w));
+    .filter((w) => w.length > 2 && !TAG_STOP_WORDS.has(w) && (!/^\d+$/.test(w) || w.length === 4));
 
   const freq: Record<string, number> = {};
   for (const w of words) {
     freq[w] = (freq[w] || 0) + 1;
   }
+  for (let i = 0; i < words.length - 1; i++) {
+    const bg = `${words[i]} ${words[i + 1]}`;
+    freq[bg] = (freq[bg] || 0) + 0.6;
+  }
 
   const sortedWords = Object.keys(freq).sort((a, b) => freq[b] - freq[a]);
-  const autoTags = sortedWords.slice(0, 5);
+  const autoTags = sortedWords.slice(0, 12);
 
   const nameTokens = filename
     .replace(/\.[^/.]+$/, "")
@@ -197,8 +312,8 @@ export const generateLocalSummaryAndTags = (
 
   const ext = filename.split(".").pop()?.toLowerCase() || docType;
   const tags = Array.from(
-    new Set([docType, ext, ...nameTokens.slice(0, 2), ...folderTokens.slice(-2), ...autoTags])
-  ).slice(0, 10);
+    new Set([docType, ext, ...nameTokens.slice(0, 3), ...folderTokens.slice(-3), ...autoTags])
+  ).slice(0, 20);
 
   return { summary, tags };
 };
@@ -209,7 +324,15 @@ export const parseTxtContent = (
   docType: DocumentType = "txt",
   folderPath?: string
 ): ParsedDocument => {
-  const trimmed = (content || "").trim();
+  const ext = filename.split(".").pop()?.toLowerCase() || "";
+  let processed = content || "";
+  if (["html", "htm", "xml"].includes(ext)) {
+    processed = processed
+      .replace(/<(script|style)[^>]*>[\s\S]*?<\/\1>/gi, " ")
+      .replace(/<[^>]+>/g, " ");
+    processed = decodeXmlEntities(processed).replace(/\s+/g, " ");
+  }
+  const trimmed = processed.trim();
   if (!trimmed) {
     const fallback = `Empty text document: ${filename}.`;
     const { summary, tags } = generateLocalSummaryAndTags(fallback, filename, docType, folderPath);
@@ -252,14 +375,14 @@ export const parseCsvContent = (
   if (lines.length === 0) {
     return parseTxtContent("", filename, "csv", folderPath);
   }
-  const previewText = lines.slice(0, 500).join("\n");
+  const previewText = lines.slice(0, 1000).join("\n");
   const { summary, tags } = generateLocalSummaryAndTags(previewText, filename, "csv", folderPath);
   return {
     text: previewText,
     summary: `${lines.length} rows — ${summary}`,
     tags,
-    extractionStatus: lines.length > 500 ? "partial" : "extracted",
-    extractionNote: lines.length > 500 ? `Indexed first 500 of ${lines.length} rows.` : undefined,
+    extractionStatus: lines.length > 1000 ? "partial" : "extracted",
+    extractionNote: lines.length > 1000 ? `Indexed first 1000 of ${lines.length} rows.` : undefined,
   };
 };
 
@@ -286,7 +409,6 @@ export const parseDocxFromBase64 = async (
       const xml = await zip.file(path)?.async("string");
       if (!xml) continue;
 
-      // Preserve paragraph boundaries so headings and rows stay readable
       const paragraphs = xml.split(/<\/w:p>/);
       for (const p of paragraphs) {
         const matches = p.match(/<w:t[^>]*>([\s\S]*?)<\/w:t>/g);
@@ -331,7 +453,6 @@ export const parseXlsxFromBase64 = async (
   try {
     const zip = await JSZip.loadAsync(base64, { base64: true });
 
-    // Load shared strings table
     const sharedStrings: string[] = [];
     const ssXml = await zip.file("xl/sharedStrings.xml")?.async("string");
     if (ssXml) {
@@ -358,7 +479,7 @@ export const parseXlsxFromBase64 = async (
       lines.push(`[${sheetName}]`);
 
       const rows = sheetXml.match(/<row[\s\S]*?<\/row>/g) || [];
-      for (const row of rows.slice(0, 300)) {
+      for (const row of rows.slice(0, 500)) {
         const cellMatches = row.match(/<c\b[^>]*>[\s\S]*?<\/c>/g) || [];
         const rowValues: string[] = [];
         for (const cell of cellMatches) {
@@ -426,7 +547,7 @@ export const parsePdfFromBase64 = (
 
   const note =
     compressedStreams > 0
-      ? "PDF uses compressed streams. Connect backend server (pypdf) for full text extraction."
+      ? "PDF uses compressed streams. Start backend server (pypdf) for full text extraction."
       : "PDF appears to be scanned/image-only or contains no extractable text.";
   const fallback = `PDF document: ${filename}. ${folderPath ? `Folder: ${folderPath}. ` : ""}${note}`;
   const { summary, tags } = generateLocalSummaryAndTags(fallback, filename, "pdf", folderPath);
@@ -439,8 +560,79 @@ export const parsePdfFromBase64 = (
   };
 };
 
+export const parsePdfFromBase64Async = async (
+  base64: string,
+  filename: string,
+  folderPath?: string
+): Promise<ParsedDocument> => {
+  const { text: extracted, compressedStreams, decompressedStreams } =
+    await extractPdfTextFromBase64Async(base64);
+
+  if (extracted.trim().length > 0) {
+    const { summary, tags } = generateLocalSummaryAndTags(extracted, filename, "pdf", folderPath);
+    const partial = compressedStreams > decompressedStreams;
+    return {
+      text: extracted,
+      summary,
+      tags,
+      extractionStatus: partial ? "partial" : "extracted",
+      extractionNote: partial
+        ? "Some compressed PDF streams could not be decoded locally; backend pypdf provides complete extraction."
+        : undefined,
+    };
+  }
+
+  return parsePdfFromBase64(base64, filename, folderPath);
+};
+
+const runGroqImageOcr = async (base64: string, filename: string): Promise<string | null> => {
+  if (!GROQ_API_KEY || !base64 || base64.length > 6 * 1024 * 1024) return null;
+  const ext = filename.split(".").pop()?.toLowerCase() || "jpeg";
+  const mime =
+    ext === "png" ? "image/png" : ext === "webp" ? "image/webp" : ext === "gif" ? "image/gif" : "image/jpeg";
+
+  try {
+    const response = await fetch(GROQ_API_URL, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${GROQ_API_KEY}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: GROQ_VISION_MODEL,
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text:
+                  "Extract ALL readable text verbatim from this document image (headings, tables, IDs, dates, amounts, names). " +
+                  "If there is little text, also provide a 1-line summary of what the image shows. Return plain text only.\n" +
+                  `Filename: ${filename}`,
+              },
+              {
+                type: "image_url",
+                image_url: { url: `data:${mime};base64,${base64}` },
+              },
+            ],
+          },
+        ],
+        temperature: 0,
+        max_tokens: 1500,
+      }),
+    });
+    if (!response.ok) return null;
+    const data = await response.json();
+    const text = (data?.choices?.[0]?.message?.content || "").trim();
+    return text || null;
+  } catch {
+    return null;
+  }
+};
+
 export const parseImageMetadata = (filename: string, folderPath?: string): ParsedDocument => {
-  const note = "Image OCR is not available locally; indexed by filename and folder path.";
+  const note = "Image OCR requires backend Vision OCR or GROQ_API_KEY; indexed by filename and folder path.";
   const text = `Image file: ${filename}. ${folderPath ? `Folder: ${folderPath}. ` : ""}${note}`;
   const { summary, tags } = generateLocalSummaryAndTags(text, filename, "image", folderPath);
   return {
@@ -450,6 +642,24 @@ export const parseImageMetadata = (filename: string, folderPath?: string): Parse
     extractionStatus: "metadata_only",
     extractionNote: note,
   };
+};
+
+export const parseImageFromBase64 = async (
+  base64: string,
+  filename: string,
+  folderPath?: string
+): Promise<ParsedDocument> => {
+  const ocrText = await runGroqImageOcr(base64, filename);
+  if (ocrText) {
+    const { summary, tags } = generateLocalSummaryAndTags(ocrText, filename, "image", folderPath);
+    return {
+      text: ocrText,
+      summary,
+      tags,
+      extractionStatus: "extracted",
+    };
+  }
+  return parseImageMetadata(filename, folderPath);
 };
 
 export const parseTxtFile = async (
@@ -486,7 +696,7 @@ export const parsePdfFile = async (
 ): Promise<ParsedDocument> => {
   try {
     const base64 = await readFileContent(uri, "base64");
-    return parsePdfFromBase64(base64, filename, folderPath);
+    return await parsePdfFromBase64Async(base64, filename, folderPath);
   } catch (e) {
     console.warn("[Local Parser] PDF read warning:", e);
     return {
@@ -500,10 +710,18 @@ export const parsePdfFile = async (
 };
 
 export const parseImageFile = async (
-  _uri: string,
+  uri: string,
   filename: string,
   folderPath?: string
 ): Promise<ParsedDocument> => {
+  if (GROQ_API_KEY && uri) {
+    try {
+      const base64 = await readFileContent(uri, "base64");
+      return await parseImageFromBase64(base64, filename, folderPath);
+    } catch {
+      // Fallback to metadata below
+    }
+  }
   return parseImageMetadata(filename, folderPath);
 };
 
@@ -549,9 +767,6 @@ export const parseDocument = async (
 export const parseWebFile = async (file: File, folderPath?: string): Promise<ParsedDocument> => {
   const docType = detectDocType(file.name);
 
-  if (docType === "image") {
-    return parseImageMetadata(file.name, folderPath);
-  }
   if (docType === "txt") {
     return parseTxtContent(await file.text(), file.name, "txt", folderPath);
   }
@@ -561,7 +776,10 @@ export const parseWebFile = async (file: File, folderPath?: string): Promise<Par
   if (docType === "csv") {
     return parseCsvContent(await file.text(), file.name, folderPath);
   }
-  if (docType === "docx" || docType === "xlsx" || docType === "pdf") {
+  if (docType === "docx" || docType === "xlsx" || docType === "pdf" || docType === "image") {
+    if (docType === "image" && !GROQ_API_KEY) {
+      return parseImageMetadata(file.name, folderPath);
+    }
     const base64 = await new Promise<string>((resolve, reject) => {
       const reader = new FileReader();
       reader.onloadend = () => {
@@ -573,7 +791,8 @@ export const parseWebFile = async (file: File, folderPath?: string): Promise<Par
     });
     if (docType === "docx") return parseDocxFromBase64(base64, file.name, folderPath);
     if (docType === "xlsx") return parseXlsxFromBase64(base64, file.name, folderPath);
-    return parsePdfFromBase64(base64, file.name, folderPath);
+    if (docType === "image") return parseImageFromBase64(base64, file.name, folderPath);
+    return await parsePdfFromBase64Async(base64, file.name, folderPath);
   }
 
   const note = "Unsupported format; indexed by filename and folder path.";

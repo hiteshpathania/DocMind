@@ -7,6 +7,7 @@ export interface DocumentItem {
   name: string;
   type: DocumentType;
   folder: string;
+  directory?: string;
   folderId?: string;
   relativePath?: string;
   source?: "upload" | "folder_scan";
@@ -20,6 +21,8 @@ export interface DocumentItem {
   contentHash?: string;
   extractionStatus?: ExtractionStatus;
   extractionNote?: string;
+  matchedSnippet?: string;
+  matchedKeywords?: string[];
 }
 
 export interface ChatMessage {

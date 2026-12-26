@@ -1,7 +1,24 @@
+import os
 from functools import lru_cache
 from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _read_root_groq_key() -> str:
+    env_val = os.getenv("GROQ_API_KEY") or os.getenv("EXPO_PUBLIC_GROQ_API_KEY") or ""
+    if env_val.strip():
+        return env_val.strip()
+    root_env = Path(__file__).resolve().parents[2] / ".env"
+    if root_env.exists():
+        for line in root_env.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k.strip() in ("GROQ_API_KEY", "EXPO_PUBLIC_GROQ_API_KEY") and v.strip():
+                return v.strip().strip('"').strip("'")
+    return ""
 
 
 class Settings(BaseSettings):
@@ -11,7 +28,7 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    database_url: str = "postgresql://docmind:docmind_secret@localhost:5432/docmind"
+    database_url: str = "sqlite:///./docmind.db"
     redis_url: str = "redis://localhost:6379/0"
 
     secret_key: str = "change-this-to-a-random-secret-key-in-production"
@@ -19,6 +36,9 @@ class Settings(BaseSettings):
     algorithm: str = "HS256"
 
     openai_api_key: str = ""
+    groq_api_key: str = ""
+    groq_model: str = "llama-3.1-8b-instant"
+    groq_vision_model: str = "meta-llama/llama-4-scout-17b-16e-instruct"
     huggingface_api_key: str = ""
 
     api_host: str = "0.0.0.0"
@@ -53,6 +73,10 @@ class Settings(BaseSettings):
             if entry:
                 roots.append(Path(entry).expanduser().resolve())
         return roots
+
+    @property
+    def effective_groq_api_key(self) -> str:
+        return self.groq_api_key.strip() or _read_root_groq_key()
 
     @property
     def max_upload_bytes(self) -> int:

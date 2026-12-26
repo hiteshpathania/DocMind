@@ -2,7 +2,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import text
+from sqlalchemy import inspect, text
 
 from app.api import auth, chat, documents, sync
 from app.config import get_settings
@@ -13,9 +13,31 @@ from app.services.redis_client import redis_ping
 settings = get_settings()
 
 
+def _ensure_schema_columns() -> None:
+    """Safely add new columns to existing SQLite/Postgres tables without losing data."""
+    inspector = inspect(engine)
+    is_pg = engine.dialect.name == "postgresql"
+    migrations = [
+        ("documents", "directory_path", "VARCHAR(1024) DEFAULT ''"),
+        (
+            "document_chunks",
+            "keywords",
+            "TEXT[] DEFAULT '{}'" if is_pg else "JSON DEFAULT '[]'",
+        ),
+    ]
+    with engine.begin() as conn:
+        for table_name, col_name, col_def in migrations:
+            if not inspector.has_table(table_name):
+                continue
+            existing_cols = {c["name"] for c in inspector.get_columns(table_name)}
+            if col_name not in existing_cols:
+                conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def}"))
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     Base.metadata.create_all(bind=engine)
+    _ensure_schema_columns()
     settings.upload_path.mkdir(parents=True, exist_ok=True)
     yield
 

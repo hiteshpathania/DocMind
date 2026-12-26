@@ -21,6 +21,11 @@ import { STORAGE_KEYS } from "@/constants/config";
 import { initialChatMessages } from "@/constants/mockData";
 import { colors, spacing, radius } from "@/constants/theme";
 import { ChatMessage, DocumentItem, SyncFolder } from "@/constants/types";
+import {
+  checkBackendHealth,
+  fetchBackendSyncStatus,
+  sendBackendChat,
+} from "@/services/api";
 import { queryGeminiChat, isGeminiKeyConfigured } from "@/utils/gemini";
 import { buildLocalAnswer, searchDocuments } from "@/utils/search";
 import {
@@ -65,6 +70,8 @@ export default function ChatScreen() {
   const [messages, setMessages] = useState<ChatMessage[]>(initialChatMessages);
   const [folders, setFolders] = useState<SyncFolder[]>([]);
   const [selectedFolderId, setSelectedFolderId] = useState<string | null>(null);
+  const [sessionId, setSessionId] = useState<string | null>(null);
+  const [backendConnected, setBackendConnected] = useState(false);
   const [input, setInput] = useState("");
   const [isThinking, setIsThinking] = useState(false);
   const [isApiKeyPresent, setIsApiKeyPresent] = useState(true);
@@ -72,17 +79,33 @@ export default function ChatScreen() {
 
   const loadState = useCallback(async () => {
     try {
-      const [stored, storedFolders] = await Promise.all([
+      const [stored, storedFolders, health] = await Promise.all([
         getStoredChatMessages(),
         getStoredSyncFolders(),
+        checkBackendHealth(),
       ]);
       if (stored.length > 0) {
         setMessages(stored);
       }
-      setFolders(storedFolders);
+      let nextFolders = storedFolders;
+      const connected = Boolean(health);
+      setBackendConnected(connected);
+      if (connected) {
+        try {
+          const syncStatus = await fetchBackendSyncStatus();
+          const backendIds = new Set(syncStatus.folders.map((f) => f.id));
+          const offlineFolders = storedFolders.filter(
+            (f) => f.id.startsWith("folder_") && !backendIds.has(f.id)
+          );
+          nextFolders = [...syncStatus.folders, ...offlineFolders];
+        } catch {
+          // Keep cached folders on transient error
+        }
+      }
+      setFolders(nextFolders);
       setIsApiKeyPresent(isGeminiKeyConfigured());
       setSelectedFolderId((prev) =>
-        prev && !storedFolders.some((f) => f.id === prev) ? null : prev
+        prev && !nextFolders.some((f) => f.id === prev) ? null : prev
       );
     } catch (e) {
       console.error("[Chat] Failed to load state:", e);
@@ -99,6 +122,7 @@ export default function ChatScreen() {
     try {
       await AsyncStorage.removeItem(STORAGE_KEYS.CHAT_MESSAGES);
       setMessages(initialChatMessages);
+      setSessionId(null);
     } catch (e) {
       console.error("[Chat] Failed to clear chat:", e);
     }
@@ -125,6 +149,34 @@ export default function ChatScreen() {
       setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 100);
 
       try {
+        const health = await checkBackendHealth();
+        setBackendConnected(Boolean(health));
+
+        if (health) {
+          try {
+            const folderName = selectedFolderId
+              ? folders.find((f) => f.id === selectedFolderId)?.name || null
+              : null;
+            const backendReply = await sendBackendChat(trimmed, sessionId, folderName);
+            if (backendReply.sessionId) {
+              setSessionId(backendReply.sessionId);
+            }
+            const assistantMessage: ChatMessage = {
+              id: backendReply.id,
+              role: "assistant",
+              content: backendReply.content,
+              timestamp: backendReply.timestamp,
+              documents: backendReply.documents,
+            };
+            const updated = [...newMsgs, assistantMessage];
+            setMessages(updated);
+            saveStoredChatMessages(updated);
+            return;
+          } catch (backendErr) {
+            console.warn("[Chat] Backend RAG query failed, falling back to local index:", backendErr);
+          }
+        }
+
         const [docs, storedFolders] = await Promise.all([
           getStoredDocuments(),
           getStoredSyncFolders(),
@@ -192,7 +244,11 @@ export default function ChatScreen() {
             const contextParts = pickedResults.map((result, i) => {
               const doc = result.doc;
               const docText = fullTexts[doc.id] || doc.summary || "";
-              const location = doc.relativePath ? `${doc.folder}/${doc.relativePath}` : doc.folder;
+              const rel = doc.relativePath || "";
+              const parentDir = rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/")) : "";
+              const directory =
+                doc.directory || (parentDir ? `${doc.folder}/${parentDir}` : doc.folder);
+              const location = rel ? `${doc.folder}/${rel}` : doc.folder;
               const status = doc.extractionStatus || "extracted";
               const contentExcerpt =
                 docText.length > 5000
@@ -200,11 +256,12 @@ export default function ChatScreen() {
                   : docText;
 
               return (
-                `Document [${i + 1}]: ${doc.name}\n` +
+                `Document [${i + 1}] File Name: ${doc.name}\n` +
+                `Directory: ${directory}\n` +
                 `Folder Path: ${location}\n` +
                 `Type: ${doc.type}\n` +
                 `Extraction Status: ${status}${doc.extractionNote ? ` (${doc.extractionNote})` : ""}\n` +
-                `Tags: ${doc.tags.join(", ")}\n` +
+                `Keywords: ${doc.tags.join(", ")}\n` +
                 `Summary: ${doc.summary}\n` +
                 `Extracted Content:\n${contentExcerpt}`
               );
@@ -254,7 +311,7 @@ export default function ChatScreen() {
 
       setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 100);
     },
-    [messages, isThinking, selectedFolderId]
+    [messages, isThinking, selectedFolderId, sessionId, folders]
   );
 
   return (
@@ -264,9 +321,11 @@ export default function ChatScreen() {
           <View>
             <Text style={styles.title}>DocMind</Text>
             <Text style={styles.subtitle}>
-              {isApiKeyPresent
-                ? "AI Assistant over Permissioned Folders"
-                : "Local Search Mode over Permissioned Folders"}
+              {backendConnected
+                ? "SQLite RAG Database • Keywords & Directory Search"
+                : isApiKeyPresent
+                  ? "Local AI Search over Permissioned Folders"
+                  : "Local Search Mode over Permissioned Folders"}
             </Text>
           </View>
           <View style={styles.headerRight}>

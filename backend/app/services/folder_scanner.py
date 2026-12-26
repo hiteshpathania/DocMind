@@ -9,7 +9,7 @@ from app.models import Document, SyncFolder
 from app.services.document_processor import process_uploaded_file
 from app.services.redis_client import cache_delete_pattern
 from app.services.search import index_document
-from app.utils.helpers import compute_file_hash
+from app.utils.helpers import compute_file_hash, derive_directory_path
 
 settings = get_settings()
 
@@ -176,12 +176,14 @@ def scan_sync_folder(db: Session, folder: SyncFolder) -> dict:
                     continue
 
                 folder_context = f"{folder.name}/{rel_path}"
+                dir_path = derive_directory_path(folder.name, rel_path, "folder_scan", folder.path)
                 processed = process_uploaded_file(file_path, filename, folder=folder_context)
 
                 if existing:
                     existing.name = filename
                     existing.file_type = processed["file_type"]
                     existing.folder = folder.name
+                    existing.directory_path = dir_path
                     existing.file_path = str(resolved_file)
                     existing.file_size = file_size
                     existing.summary = processed["summary"]
@@ -203,6 +205,7 @@ def scan_sync_folder(db: Session, folder: SyncFolder) -> dict:
                         file_type=processed["file_type"],
                         folder=folder.name,
                         relative_path=rel_path,
+                        directory_path=dir_path,
                         source="folder_scan",
                         file_path=str(resolved_file),
                         file_size=file_size,

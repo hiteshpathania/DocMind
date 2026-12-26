@@ -318,15 +318,21 @@ export const buildLocalAnswer = (
   }
 
   const lines = matches.slice(0, 3).map((m, i) => {
-    const location = m.doc.relativePath
-      ? `${m.doc.folder}/${m.doc.relativePath}`
-      : m.doc.folder;
+    const rel = m.doc.relativePath || "";
+    const parentDir = rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/")) : "";
+    const directory =
+      m.doc.directory || (parentDir ? `${m.doc.folder}/${parentDir}` : m.doc.folder);
     const statusNote =
       m.doc.extractionStatus === "metadata_only"
         ? " *(metadata only — no readable text extracted)*"
         : "";
-    return `[${i + 1}] **${m.doc.name}** (${location})${statusNote}\n${m.snippet}`;
+    const kwLine = m.doc.tags?.length ? `\nKeywords: ${m.doc.tags.slice(0, 6).join(", ")}` : "";
+    return (
+      `[${i + 1}] **${m.doc.name}**${statusNote}\n` +
+      `Directory: \`${directory}\` • File Name: \`${m.doc.name}\`${kwLine}\n` +
+      `${m.snippet}`
+    );
   });
 
-  return `${notePrefix}I found **${matches.length}** matching document(s) inside your indexed folders:\n\n${lines.join("\n\n")}`;
+  return `${notePrefix}I found **${matches.length}** matching document(s) inside your indexed files:\n\n${lines.join("\n\n")}`;
 };

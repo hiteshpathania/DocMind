@@ -33,11 +33,12 @@ export const queryGeminiChat = async (
   const systemMessage = {
     role: "system",
     content:
-      "You are DocMind, a helpful and precise personal document assistant that searches inside permissioned folders. " +
-      "Answer the user's question accurately using ONLY the provided document context (document names, folders, " +
-      "relative paths inside folders, types, tags, summaries, extraction status, and extracted text/snippets). " +
-      "Always state clearly which document and folder/subfolder path contains the requested data. " +
-      "If a file is marked metadata_only (for example a scanned image or compressed PDF without local OCR), " +
+      "You are DocMind, a RAG document assistant backed by extracted file contents and keywords. " +
+      "Answer the user's question accurately using ONLY the provided document context (file names, directories, " +
+      "relative paths, types, keywords, summaries, extraction status, and extracted text/snippets). " +
+      "For EVERY matching file you reference, you MUST explicitly state its **Directory** and **File Name** " +
+      "(for example: Directory: `Folder/Subfolder`, File Name: `file.pdf`). " +
+      "If a file is marked metadata_only (for example a scanned image without OCR), " +
       "mention that clearly instead of guessing its contents.",
   };
 

@@ -3,6 +3,7 @@ import { Alert, Pressable, StyleSheet, Text, View } from "react-native";
 import { colors, radius, spacing } from "@/constants/theme";
 import { ChatMessage, DocumentItem } from "@/constants/types";
 import { DocumentCard } from "./DocumentCard";
+import { getBackendDocumentFileUrl } from "@/services/api";
 import { openLocalDocument } from "@/utils/storage";
 
 interface ChatBubbleProps {
@@ -27,7 +28,8 @@ export function ChatBubble({ message }: ChatBubbleProps) {
   const isUser = message.role === "user";
 
   const handleOpenDoc = async (doc: DocumentItem) => {
-    await openLocalDocument(doc.localUri || "", doc.name);
+    const uri = doc.localUri || getBackendDocumentFileUrl(doc.id);
+    await openLocalDocument(uri, doc.name);
   };
 
   return (

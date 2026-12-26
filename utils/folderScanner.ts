@@ -8,6 +8,14 @@ import {
   SyncFolder,
 } from "@/constants/types";
 import {
+  deleteBackendSyncFolder,
+  isBackendOnline,
+  pruneClientFolderInBackend,
+  registerClientFolderInBackend,
+  rescanServerFolder,
+  uploadFileToBackend,
+} from "@/services/api";
+import {
   detectDocType,
   isSupportedFile,
   parseDocument,
@@ -336,12 +344,37 @@ const indexDiscoveredFiles = async (
   discoveryErrors: string[],
   onProgress?: (progress: ScanProgress) => void
 ): Promise<ScanResult> => {
+  let effectiveFolder: SyncFolder = folder;
+  let useBackend = false;
+
+  if (await isBackendOnline()) {
+    try {
+      const serverFolder = await registerClientFolderInBackend(
+        folder.name,
+        folder.path,
+        folder.recursive !== false
+      );
+      effectiveFolder = {
+        ...folder,
+        id: serverFolder.id,
+        status: "syncing",
+      };
+      useBackend = true;
+    } catch (e) {
+      console.warn("[FolderScanner] Backend folder registration failed, using local index:", e);
+    }
+  }
+
   const existingDocs = await getStoredDocuments();
   const folderDocsByPath = new Map<string, DocumentItem>();
   const otherDocs: DocumentItem[] = [];
 
   for (const doc of existingDocs) {
-    if (doc.folderId === folder.id && doc.source === "folder_scan" && doc.relativePath) {
+    const sameFolder =
+      (doc.folderId === effectiveFolder.id || doc.folderId === folder.id) &&
+      doc.source === "folder_scan" &&
+      doc.relativePath;
+    if (sameFolder && doc.relativePath) {
       folderDocsByPath.set(doc.relativePath, doc);
     } else {
       otherDocs.push(doc);
@@ -359,7 +392,7 @@ const indexDiscoveredFiles = async (
 
   const emitProgress = (currentPath: string) => {
     onProgress?.({
-      folderName: folder.name,
+      folderName: effectiveFolder.name,
       currentPath,
       filesScanned: nextFolderDocs.length + failed,
       filesAdded: added,
@@ -376,7 +409,7 @@ const indexDiscoveredFiles = async (
     const existing = folderDocsByPath.get(file.relativePath);
 
     // Incremental skip when unchanged
-    if (existing && existing.contentHash === contentHash) {
+    if (existing && existing.contentHash === contentHash && (!useBackend || !existing.id.startsWith("scan_"))) {
       nextFolderDocs.push({ ...existing, synced: true });
       skipped++;
       emitProgress(file.relativePath);
@@ -386,14 +419,48 @@ const indexDiscoveredFiles = async (
     emitProgress(file.relativePath);
 
     try {
-      const folderContext = `${folder.name}/${file.relativePath}`;
+      if (useBackend) {
+        if (file.sizeBytes > 50 * 1024 * 1024) {
+          throw new Error(`Exceeded 50 MB backend upload limit (${formatBytes(file.sizeBytes)}).`);
+        }
+        const parentRel = file.relativePath.includes("/")
+          ? file.relativePath.slice(0, file.relativePath.lastIndexOf("/"))
+          : "";
+        const dirPath = parentRel ? `${effectiveFolder.name}/${parentRel}` : effectiveFolder.name;
+
+        const uploaded = await uploadFileToBackend({
+          file: file.webFile,
+          uri: file.uri,
+          name: file.name,
+          folder: effectiveFolder.name,
+          relativePath: file.relativePath,
+          directoryPath: dirPath,
+          source: "folder_scan",
+          syncFolderId: effectiveFolder.id,
+          contentHash,
+        });
+
+        nextFolderDocs.push({
+          ...uploaded,
+          localUri: file.uri || existing?.localUri,
+          contentHash,
+        });
+        if (existing) {
+          updated++;
+        } else {
+          added++;
+        }
+        continue;
+      }
+
+      const folderContext = `${effectiveFolder.name}/${file.relativePath}`;
       let parsed;
 
       if (file.sizeBytes > MAX_PARSE_FILE_BYTES) {
         parsed = {
           text: `Large file: ${file.name} (${formatBytes(file.sizeBytes)}). Located at ${folderContext}. Skipped full content parsing to stay fast.`,
-          summary: `Large file (${formatBytes(file.sizeBytes)}) in ${folder.name} — indexed by metadata.`,
-          tags: [detectDocType(file.name), folder.name.toLowerCase(), "large"],
+          summary: `Large file (${formatBytes(file.sizeBytes)}) in ${effectiveFolder.name} — indexed by metadata.`,
+          tags: [detectDocType(file.name), effectiveFolder.name.toLowerCase(), "large"],
           extractionStatus: "metadata_only" as const,
           extractionNote: `Exceeded ${formatBytes(MAX_PARSE_FILE_BYTES)} local parsing limit.`,
         };
@@ -405,13 +472,13 @@ const indexDiscoveredFiles = async (
         throw new Error("Missing file handle or URI");
       }
 
-      const docId = existing?.id || createSafeDocId(folder.id, file.relativePath);
+      const docId = existing?.id || createSafeDocId(effectiveFolder.id, file.relativePath);
       const item: DocumentItem = {
         id: docId,
         name: file.name,
         type: detectDocType(file.name),
-        folder: folder.name,
-        folderId: folder.id,
+        folder: effectiveFolder.name,
+        folderId: effectiveFolder.id,
         relativePath: file.relativePath,
         source: "folder_scan",
         size: formatBytes(file.sizeBytes),
@@ -454,13 +521,28 @@ const indexDiscoveredFiles = async (
     }
   }
 
+  if (useBackend) {
+    try {
+      const prunedFolder = await pruneClientFolderInBackend(
+        effectiveFolder.id,
+        Array.from(seenPaths),
+        subfoldersVisited,
+        skippedOutside,
+        errors
+      );
+      effectiveFolder = { ...effectiveFolder, ...prunedFolder };
+    } catch (e) {
+      console.warn("[FolderScanner] Backend prune failed:", e);
+    }
+  }
+
   // Save updated document list
   const mergedDocs = [...nextFolderDocs, ...otherDocs];
   await saveStoredDocuments(mergedDocs);
 
   // Save updated folder record
   const updatedFolder: SyncFolder = {
-    ...folder,
+    ...effectiveFolder,
     fileCount: nextFolderDocs.length,
     subfolderCount: subfoldersVisited,
     skippedCount: skippedOutside,
@@ -472,11 +554,10 @@ const indexDiscoveredFiles = async (
   };
 
   const allFolders = await getStoredSyncFolders();
-  const folderExists = allFolders.some((f) => f.id === updatedFolder.id);
-  const nextFolders = folderExists
-    ? allFolders.map((f) => (f.id === updatedFolder.id ? updatedFolder : f))
-    : [updatedFolder, ...allFolders];
-  await saveStoredSyncFolders(nextFolders);
+  const cleanedFolders = allFolders.filter(
+    (f) => f.id !== folder.id && f.id !== updatedFolder.id
+  );
+  await saveStoredSyncFolders([updatedFolder, ...cleanedFolders]);
 
   return {
     folder: updatedFolder,
@@ -572,7 +653,9 @@ export const addAndScanPermissionedFolder = async (
         const dirHandle = await win.showDirectoryPicker({ mode: "read" });
         const folderName: string = dirHandle.name || "Selected Folder";
         const existingFolders = await getStoredSyncFolders();
-        const existing = existingFolders.find((f) => f.name === folderName && f.platform === "web");
+        const existing = existingFolders.find(
+          (f) => f.name === folderName && (f.platform === "web" || f.path === `/${folderName}`)
+        );
         const folder: SyncFolder = existing || {
           id: `folder_${Date.now()}`,
           name: folderName,
@@ -623,7 +706,9 @@ export const addAndScanPermissionedFolder = async (
 
     const existingFolders = await getStoredSyncFolders();
     const existing = existingFolders.find(
-      (f) => f.name === fallback.folderName && f.platform === "web"
+      (f) =>
+        f.name === fallback.folderName &&
+        (f.platform === "web" || f.path === `/${fallback.folderName}`)
     );
     const folder: SyncFolder = existing || {
       id: `folder_${Date.now()}`,
@@ -753,7 +838,10 @@ export const rescanPermissionedFolder = async (
     );
   }
 
-  if (folder.platform === "web") {
+  if (
+    folder.platform === "web" ||
+    (Platform.OS === "web" && folder.path.startsWith("/"))
+  ) {
     const handle = webDirectoryHandles.get(folder.id);
     if (handle) {
       const stats = { subfoldersVisited: 0, skipped: 0, errors: [] as string[] };
@@ -813,6 +901,17 @@ export const rescanPermissionedFolder = async (
     );
   }
 
+  if (
+    (folder.platform === "server" ||
+      (!folder.platform &&
+        !folder.path.startsWith("content://") &&
+        !folder.path.startsWith("ios://") &&
+        !folder.path.startsWith("/"))) &&
+    (await isBackendOnline())
+  ) {
+    return await rescanServerFolder(folder.id);
+  }
+
   throw new Error(
     "On iOS, please use 'Grant Folder Access & Scan' to select updated files from the Files app."
   );
@@ -855,6 +954,10 @@ export const removePermissionedFolder = async (
   deleteIndexedDocs = true
 ): Promise<void> => {
   webDirectoryHandles.delete(folderId);
+
+  if (await isBackendOnline()) {
+    await deleteBackendSyncFolder(folderId).catch(() => {});
+  }
 
   const folders = await getStoredSyncFolders();
   await saveStoredSyncFolders(folders.filter((f) => f.id !== folderId));
