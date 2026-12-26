@@ -83,12 +83,11 @@ def get_embedding(text: str) -> list[float]:
 
 
 def cosine_similarity(a: list[float], b: list[float]) -> float:
-    if not a or not b:
+    if not a or not b or len(a) != len(b):
         return 0.0
-    min_len = min(len(a), len(b))
-    dot = sum(a[i] * b[i] for i in range(min_len))
-    mag_a = math.sqrt(sum(x * x for x in a[:min_len]))
-    mag_b = math.sqrt(sum(x * x for x in b[:min_len]))
+    dot = sum(x * y for x, y in zip(a, b))
+    mag_a = math.sqrt(sum(x * x for x in a))
+    mag_b = math.sqrt(sum(x * x for x in b))
     if mag_a == 0 or mag_b == 0:
         return 0.0
     return dot / (mag_a * mag_b)

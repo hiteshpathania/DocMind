@@ -21,6 +21,7 @@ def chat(
         user_id=current_user.id,
         query=payload.query,
         session_id=payload.session_id,
+        folder=payload.folder,
     )
     return ChatMessageResponse(
         id=response["id"],

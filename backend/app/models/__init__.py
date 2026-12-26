@@ -38,6 +38,13 @@ class Document(Base):
     embedding: Mapped[list[float] | None] = mapped_column(JSONB, nullable=True)
     synced: Mapped[bool] = mapped_column(Boolean, default=True)
     indexed: Mapped[bool] = mapped_column(Boolean, default=False)
+    relative_path: Mapped[str] = mapped_column(String(1024), default="")
+    content_hash: Mapped[str] = mapped_column(String(128), default="", index=True)
+    source: Mapped[str] = mapped_column(String(32), default="upload")
+    extraction_status: Mapped[str] = mapped_column(String(32), default="extracted")
+    sync_folder_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sync_folders.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
@@ -96,5 +103,10 @@ class SyncFolder(Base):
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     path: Mapped[str] = mapped_column(String(1024), nullable=False)
     file_count: Mapped[int] = mapped_column(Integer, default=0)
+    subfolder_count: Mapped[int] = mapped_column(Integer, default=0)
+    skipped_count: Mapped[int] = mapped_column(Integer, default=0)
+    permission_granted: Mapped[bool] = mapped_column(Boolean, default=True)
+    recursive: Mapped[bool] = mapped_column(Boolean, default=True)
     status: Mapped[str] = mapped_column(String(32), default="pending")
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

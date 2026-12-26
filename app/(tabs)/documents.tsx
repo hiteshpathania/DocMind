@@ -1,10 +1,13 @@
 import { Ionicons } from "@expo/vector-icons";
-import { useEffect, useMemo, useState } from "react";
+import { useFocusEffect } from "expo-router";
+import { useCallback, useMemo, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
   FlatList,
+  Platform,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   TextInput,
@@ -13,20 +16,24 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 import * as DocumentPicker from "expo-document-picker";
 import * as Sharing from "expo-sharing";
-import AsyncStorage from "@react-native-async-storage/async-storage";
 import { DocumentCard } from "@/components/DocumentCard";
 import { colors, radius, spacing } from "@/constants/theme";
-import { DocumentItem } from "@/constants/types";
+import { DocumentItem, ScanProgress, SyncFolder } from "@/constants/types";
+import { addAndScanPermissionedFolder } from "@/utils/folderScanner";
+import { detectDocType, parseDocument } from "@/utils/parser";
+import { searchDocuments } from "@/utils/search";
 import {
-  getStoredDocuments,
-  saveStoredDocuments,
-  saveFileLocally,
+  deleteDocumentFullText,
   deleteLocalFile,
   formatBytes,
+  getAllFullTextsForDocs,
+  getStoredDocuments,
+  getStoredSyncFolders,
   openLocalDocument,
+  saveFileLocally,
+  saveStoredDocuments,
+  setDocumentFullText,
 } from "@/utils/storage";
-import { parseDocument } from "@/utils/parser";
-import { isGeminiKeyConfigured } from "@/utils/gemini";
 
 type FilterType = "all" | DocumentItem["type"];
 
@@ -35,31 +42,44 @@ const FILTERS: { key: FilterType; label: string }[] = [
   { key: "pdf", label: "PDF" },
   { key: "image", label: "Images" },
   { key: "docx", label: "Word" },
+  { key: "xlsx", label: "Excel" },
+  { key: "csv", label: "CSV" },
+  { key: "txt", label: "Text" },
 ];
 
 export default function DocumentsScreen() {
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
+  const [folders, setFolders] = useState<SyncFolder[]>([]);
+  const [selectedFolder, setSelectedFolder] = useState<string>("all");
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<FilterType>("all");
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
+  const [isScanning, setIsScanning] = useState(false);
+  const [scanProgress, setScanProgress] = useState<ScanProgress | null>(null);
 
-  const loadDocuments = async (showLoading = true) => {
+  const loadDocuments = useCallback(async (showLoading = true) => {
     if (showLoading) setLoading(true);
     try {
-      const docs = await getStoredDocuments();
+      const [docs, storedFolders] = await Promise.all([
+        getStoredDocuments(),
+        getStoredSyncFolders(),
+      ]);
       setDocuments(docs);
+      setFolders(storedFolders);
     } catch (e) {
       console.error("Error loading documents:", e);
     } finally {
       if (showLoading) setLoading(false);
     }
-  };
-
-  useEffect(() => {
-    loadDocuments(true);
   }, []);
+
+  useFocusEffect(
+    useCallback(() => {
+      loadDocuments(false);
+    }, [loadDocuments])
+  );
 
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -67,14 +87,41 @@ export default function DocumentsScreen() {
     setRefreshing(false);
   };
 
-  const detectDocType = (filename: string): DocumentItem["type"] => {
-    const ext = filename.split(".").pop()?.toLowerCase() || "";
-    if (ext === "pdf") return "pdf";
-    if (["png", "jpg", "jpeg", "gif", "webp"].includes(ext)) return "image";
-    if (["doc", "docx"].includes(ext)) return "docx";
-    if (ext === "xlsx") return "xlsx";
-    if (["txt", "md"].includes(ext)) return "txt";
-    return "other";
+  const notify = (title: string, message: string) => {
+    if (Platform.OS === "web") {
+      alert(`${title}\n\n${message}`);
+    } else {
+      Alert.alert(title, message);
+    }
+  };
+
+  const handleScanFolder = async () => {
+    if (isScanning || isUploading) return;
+    setIsScanning(true);
+    setScanProgress(null);
+
+    try {
+      const result = await addAndScanPermissionedFolder((progress) => {
+        setScanProgress(progress);
+      });
+      if (!result) return;
+
+      await loadDocuments(false);
+      notify(
+        "Folder Scan Complete",
+        `Scanned "${result.folder.name}" (${result.subfoldersVisited} subfolders).\n` +
+          `Added: ${result.added} • Updated: ${result.updated} • Unchanged: ${result.skipped}` +
+          (result.failed > 0 ? `\nErrors: ${result.failed}` : "")
+      );
+    } catch (error) {
+      notify(
+        "Folder Scan Failed",
+        error instanceof Error ? error.message : "Could not scan folder."
+      );
+    } finally {
+      setIsScanning(false);
+      setScanProgress(null);
+    }
   };
 
   const handleUpload = async () => {
@@ -84,6 +131,9 @@ export default function DocumentsScreen() {
         type: [
           "application/pdf",
           "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+          "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+          "text/csv",
+          "application/json",
           "text/plain",
           "image/*",
         ],
@@ -91,7 +141,6 @@ export default function DocumentsScreen() {
       });
 
       if (res.canceled || !res.assets || res.assets.length === 0) {
-        console.log("[Upload] Document Picker canceled or returned no assets.");
         return;
       }
 
@@ -99,124 +148,147 @@ export default function DocumentsScreen() {
       const asset = res.assets[0];
       const docType = detectDocType(asset.name);
 
-      console.log(`[Trace] Picked URI: ${asset.uri}`);
-      console.log(`[Trace] MIME type: ${asset.mimeType || "unknown"}, Size: ${asset.size || 0} bytes`);
-
-      console.log("[Trace] Copying/converting file locally via saveFileLocally...");
       const localUri = await saveFileLocally(asset);
+      const parsed = await parseDocument(localUri, asset.name, `Local/${asset.name}`);
 
-      console.log("[Trace] Parsing document content 100% locally...");
-      const parsed = await parseDocument(localUri, asset.name);
-      const extractedText = parsed.text;
-      const summary = parsed.summary;
-      const tags = parsed.tags;
-
-      console.log(`[Trace] Extracted text length: ${extractedText.length}`);
-      console.log(`[Trace] Summary: "${summary}"`);
-      console.log(`[Trace] Tags: ${JSON.stringify(tags)}`);
-
-      // Save metadata in AsyncStorage list
       const newDoc: DocumentItem = {
         id: `doc_${Date.now()}`,
         name: asset.name,
         type: docType,
         folder: "Local",
+        relativePath: asset.name,
+        source: "upload",
         size: formatBytes(asset.size || 0),
+        sizeBytes: asset.size || 0,
         modifiedAt: new Date().toISOString().split("T")[0],
-        summary,
-        tags,
+        summary: parsed.summary,
+        tags: parsed.tags,
         synced: true,
         localUri,
+        extractionStatus: parsed.extractionStatus,
+        extractionNote: parsed.extractionNote,
       };
 
-      console.log("[Trace] Writing metadata and text index to AsyncStorage...");
       const currentDocs = await getStoredDocuments();
       const updatedDocs = [newDoc, ...currentDocs];
       await saveStoredDocuments(updatedDocs);
+      await setDocumentFullText(newDoc.id, parsed.text);
 
-      const fullTextsData = await AsyncStorage.getItem("docmind_full_texts");
-      const fullTexts = fullTextsData ? JSON.parse(fullTextsData) : {};
-      fullTexts[newDoc.id] = extractedText;
-      await AsyncStorage.setItem("docmind_full_texts", JSON.stringify(fullTexts));
-
-      console.log(`[Trace] Storage success: true`);
-
-      // Import and test searchDocuments
-      const { searchDocuments } = require("@/utils/search");
+      // Quick sanity verification using static searchDocuments import
+      const fullTexts = await getAllFullTextsForDocs(updatedDocs);
       const testSearch = searchDocuments(updatedDocs, asset.name.split(".")[0], fullTexts);
-      console.log(`[Trace] Search success: true (Found ${testSearch.length} search hits for file name)`);
+      console.log(`[Upload] Search check hits: ${testSearch.filter((r) => r.score > 0).length}`);
 
       setDocuments(updatedDocs);
-      Alert.alert("✓ Document uploaded successfully", `${asset.name} is indexed and ready!`);
+      const statusMsg =
+        parsed.extractionStatus === "metadata_only"
+          ? `${asset.name} added (metadata only — ${parsed.extractionNote || "no extractable text"}).`
+          : `${asset.name} is indexed and ready!`;
+      notify("Document Added", statusMsg);
     } catch (error) {
-      console.error("[Trace] Critical upload failure:", error);
-      Alert.alert("Upload Failed", error instanceof Error ? error.message : "Unknown error occurred");
+      console.error("[Upload] Failure:", error);
+      notify("Upload Failed", error instanceof Error ? error.message : "Unknown error occurred");
     } finally {
       setIsUploading(false);
     }
   };
 
   const handleOpenDocument = async (doc: DocumentItem) => {
-    const localUri = doc.localUri || "";
-    await openLocalDocument(localUri, doc.name);
+    await openLocalDocument(doc.localUri || "", doc.name);
   };
 
   const handleDownloadDocument = async (doc: DocumentItem) => {
-    if (doc.localUri) {
+    if (!doc.localUri) {
+      notify(
+        "File Preview Unavailable",
+        `This entry was indexed from "${doc.folder}/${doc.relativePath || doc.name}". Re-open it from the original folder on your device.`
+      );
+      return;
+    }
+
+    if (Platform.OS === "web") {
+      await openLocalDocument(doc.localUri, doc.name);
+      return;
+    }
+
+    try {
+      const canShare = await Sharing.isAvailableAsync();
+      if (!canShare) {
+        await openLocalDocument(doc.localUri, doc.name);
+        return;
+      }
       await Sharing.shareAsync(doc.localUri);
+    } catch {
+      await openLocalDocument(doc.localUri, doc.name);
     }
   };
 
   const handleDeleteDocument = (doc: DocumentItem) => {
-    Alert.alert(
-      "Delete Document",
-      `Are you sure you want to delete ${doc.name}?`,
-      [
-        { text: "Cancel", style: "cancel" },
-        {
-          text: "Delete",
-          style: "destructive",
-          onPress: async () => {
-            try {
-              const localUri = doc.localUri;
-              if (localUri) {
-                await deleteLocalFile(localUri);
-              }
+    const isScanned = doc.source === "folder_scan";
+    const description = isScanned
+      ? `Remove "${doc.name}" from DocMind's index? Your original file inside "${doc.folder}" will NOT be deleted.`
+      : `Are you sure you want to delete "${doc.name}"?`;
 
-              const currentDocs = await getStoredDocuments();
-              const updatedDocs = currentDocs.filter((d) => d.id !== doc.id);
-              await saveStoredDocuments(updatedDocs);
+    const performDelete = async () => {
+      try {
+        // Only delete copied local files for manual uploads — never delete user's original files inside permissioned folders
+        if (!isScanned && doc.localUri) {
+          await deleteLocalFile(doc.localUri);
+        }
 
-              const fullTextsData = await AsyncStorage.getItem("docmind_full_texts");
-              if (fullTextsData) {
-                const fullTexts = JSON.parse(fullTextsData);
-                delete fullTexts[doc.id];
-                await AsyncStorage.setItem("docmind_full_texts", JSON.stringify(fullTexts));
-              }
+        const currentDocs = await getStoredDocuments();
+        const updatedDocs = currentDocs.filter((d) => d.id !== doc.id);
+        await saveStoredDocuments(updatedDocs);
+        await deleteDocumentFullText(doc.id);
+        setDocuments(updatedDocs);
+      } catch (e) {
+        console.error("Error deleting document:", e);
+        notify("Error", "Failed to delete document.");
+      }
+    };
 
-              setDocuments(updatedDocs);
-            } catch (e) {
-              console.error("Error deleting document:", e);
-              Alert.alert("Error", "Failed to delete document.");
-            }
-          },
-        },
-      ]
-    );
+    if (Platform.OS === "web") {
+      if (window.confirm(description)) performDelete();
+      return;
+    }
+
+    Alert.alert(isScanned ? "Remove from Index" : "Delete Document", description, [
+      { text: "Cancel", style: "cancel" },
+      { text: isScanned ? "Remove" : "Delete", style: "destructive", onPress: performDelete },
+    ]);
   };
 
+  const folderChips = useMemo(() => {
+    const chips: { key: string; label: string }[] = [{ key: "all", label: "All Folders" }];
+    for (const f of folders) {
+      chips.push({ key: f.id, label: f.name });
+    }
+    const hasLocalUploads = documents.some((d) => d.source !== "folder_scan");
+    if (hasLocalUploads) {
+      chips.push({ key: "local", label: "Manual Uploads" });
+    }
+    return chips;
+  }, [folders, documents]);
+
   const filtered = useMemo(() => {
-    const q = search.toLowerCase();
+    const q = search.toLowerCase().trim();
     return documents.filter((doc) => {
+      const matchesFolder =
+        selectedFolder === "all" ||
+        (selectedFolder === "local"
+          ? doc.source !== "folder_scan"
+          : doc.folderId === selectedFolder);
       const matchesFilter = filter === "all" || doc.type === filter;
       const matchesSearch =
         !q ||
         doc.name.toLowerCase().includes(q) ||
         doc.summary.toLowerCase().includes(q) ||
-        doc.tags.some((t) => t.includes(q));
-      return matchesFilter && matchesSearch;
+        doc.folder.toLowerCase().includes(q) ||
+        (doc.relativePath || "").toLowerCase().includes(q) ||
+        doc.tags.some((t) => t.toLowerCase().includes(q));
+      return matchesFolder && matchesFilter && matchesSearch;
     });
-  }, [documents, search, filter]);
+  }, [documents, search, filter, selectedFolder]);
 
   return (
     <SafeAreaView style={styles.safe} edges={["top"]}>
@@ -224,30 +296,66 @@ export default function DocumentsScreen() {
         <View style={styles.headerRow}>
           <View style={styles.headerTitleWrap}>
             <Text style={styles.title}>Documents</Text>
-            <Text style={styles.subtitle}>{documents.length} files indexed locally</Text>
+            <Text style={styles.subtitle}>
+              {documents.length} files indexed across {folders.length} folder
+              {folders.length === 1 ? "" : "s"}
+            </Text>
           </View>
-          <Pressable
-            style={({ pressed }) => [styles.uploadBtn, pressed && styles.pressed, isUploading && styles.uploadBtnDisabled]}
-            onPress={handleUpload}
-            disabled={isUploading}
-          >
-            {isUploading ? (
-              <ActivityIndicator size="small" color="#FFFFFF" />
-            ) : (
-              <>
-                <Ionicons name="cloud-upload" size={18} color="#FFFFFF" />
-                <Text style={styles.uploadBtnText}>Upload</Text>
-              </>
-            )}
-          </Pressable>
+          <View style={styles.headerActions}>
+            <Pressable
+              style={({ pressed }) => [
+                styles.scanBtn,
+                pressed && styles.pressed,
+                (isScanning || isUploading) && styles.btnDisabled,
+              ]}
+              onPress={handleScanFolder}
+              disabled={isScanning || isUploading}
+            >
+              {isScanning ? (
+                <ActivityIndicator size="small" color={colors.primary} />
+              ) : (
+                <>
+                  <Ionicons name="folder-open" size={16} color={colors.primary} />
+                  <Text style={styles.scanBtnText}>Scan</Text>
+                </>
+              )}
+            </Pressable>
+            <Pressable
+              style={({ pressed }) => [
+                styles.uploadBtn,
+                pressed && styles.pressed,
+                (isUploading || isScanning) && styles.btnDisabled,
+              ]}
+              onPress={handleUpload}
+              disabled={isUploading || isScanning}
+            >
+              {isUploading ? (
+                <ActivityIndicator size="small" color="#FFFFFF" />
+              ) : (
+                <>
+                  <Ionicons name="cloud-upload" size={16} color="#FFFFFF" />
+                  <Text style={styles.uploadBtnText}>Upload</Text>
+                </>
+              )}
+            </Pressable>
+          </View>
         </View>
       </View>
+
+      {scanProgress && (
+        <View style={styles.progressBanner}>
+          <ActivityIndicator size="small" color={colors.primary} />
+          <Text style={styles.progressText} numberOfLines={1}>
+            Scanning {scanProgress.currentPath} ({scanProgress.filesScanned} indexed)
+          </Text>
+        </View>
+      )}
 
       <View style={styles.searchWrap}>
         <Ionicons name="search" size={18} color={colors.textMuted} />
         <TextInput
           style={styles.searchInput}
-          placeholder="Search by name or content..."
+          placeholder="Search name, folder path, tags, or summary..."
           placeholderTextColor={colors.textMuted}
           value={search}
           onChangeText={setSearch}
@@ -259,7 +367,44 @@ export default function DocumentsScreen() {
         )}
       </View>
 
-      <View style={styles.filters}>
+      {folderChips.length > 1 && (
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.folderFilters}
+        >
+          {folderChips.map((chip) => (
+            <Pressable
+              key={chip.key}
+              style={[
+                styles.folderChip,
+                selectedFolder === chip.key && styles.folderChipActive,
+              ]}
+              onPress={() => setSelectedFolder(chip.key)}
+            >
+              <Ionicons
+                name="folder-outline"
+                size={13}
+                color={selectedFolder === chip.key ? colors.accent : colors.textMuted}
+              />
+              <Text
+                style={[
+                  styles.folderChipText,
+                  selectedFolder === chip.key && styles.folderChipTextActive,
+                ]}
+              >
+                {chip.label}
+              </Text>
+            </Pressable>
+          ))}
+        </ScrollView>
+      )}
+
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        contentContainerStyle={styles.filters}
+      >
         {FILTERS.map((f) => (
           <Pressable
             key={f.key}
@@ -271,7 +416,7 @@ export default function DocumentsScreen() {
             </Text>
           </Pressable>
         ))}
-      </View>
+      </ScrollView>
 
       <FlatList
         data={filtered}
@@ -283,7 +428,7 @@ export default function DocumentsScreen() {
           <DocumentCard
             document={item}
             onOpen={() => handleOpenDocument(item)}
-            onDownload={() => handleOpenDocument(item)}
+            onDownload={() => handleDownloadDocument(item)}
             onDelete={() => handleDeleteDocument(item)}
           />
         )}
@@ -295,8 +440,12 @@ export default function DocumentsScreen() {
             </View>
           ) : (
             <View style={styles.empty}>
-              <Ionicons name="document-outline" size={48} color={colors.textMuted} />
-              <Text style={styles.emptyText}>No documents found</Text>
+              <Ionicons name="folder-open-outline" size={48} color={colors.textMuted} />
+              <Text style={styles.emptyText}>
+                {documents.length === 0
+                  ? 'Tap "Scan" to index a permissioned folder or "Upload" a file'
+                  : "No matching documents found"}
+              </Text>
             </View>
           )
         }
@@ -319,10 +468,15 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
+    gap: spacing.sm,
   },
   headerTitleWrap: {
     flex: 1,
-    marginRight: spacing.md,
+  },
+  headerActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.xs + 2,
   },
   title: {
     color: colors.text,
@@ -331,30 +485,59 @@ const styles = StyleSheet.create({
   },
   subtitle: {
     color: colors.textSecondary,
-    fontSize: 13,
+    fontSize: 12,
     marginTop: 2,
+  },
+  scanBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: `${colors.primary}18`,
+    borderWidth: 1,
+    borderColor: `${colors.primary}44`,
+    paddingHorizontal: spacing.sm + 4,
+    paddingVertical: spacing.sm + 1,
+    borderRadius: radius.md,
+    gap: 5,
+  },
+  scanBtnText: {
+    color: colors.primary,
+    fontSize: 13,
+    fontWeight: "600",
   },
   uploadBtn: {
     flexDirection: "row",
     alignItems: "center",
     backgroundColor: colors.primary,
-    paddingHorizontal: spacing.md,
+    paddingHorizontal: spacing.sm + 4,
     paddingVertical: spacing.sm + 2,
     borderRadius: radius.md,
-    gap: spacing.xs + 2,
-    elevation: 2,
-    shadowColor: colors.primary,
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.25,
-    shadowRadius: 4,
+    gap: 5,
   },
-  uploadBtnDisabled: {
+  btnDisabled: {
     opacity: 0.6,
   },
   uploadBtnText: {
     color: "#FFFFFF",
-    fontSize: 14,
+    fontSize: 13,
     fontWeight: "600",
+  },
+  progressBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.sm,
+    marginHorizontal: spacing.md,
+    marginBottom: spacing.sm,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+    borderRadius: radius.md,
+    backgroundColor: `${colors.primary}18`,
+    borderWidth: 1,
+    borderColor: `${colors.primary}44`,
+  },
+  progressText: {
+    color: colors.text,
+    fontSize: 12,
+    flex: 1,
   },
   searchWrap: {
     flexDirection: "row",
@@ -373,15 +556,43 @@ const styles = StyleSheet.create({
     color: colors.text,
     fontSize: 15,
   },
+  folderFilters: {
+    paddingHorizontal: spacing.md,
+    paddingTop: spacing.sm + 2,
+    gap: spacing.xs + 2,
+  },
+  folderChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingHorizontal: spacing.sm + 4,
+    paddingVertical: 6,
+    borderRadius: radius.full,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  folderChipActive: {
+    backgroundColor: `${colors.accent}18`,
+    borderColor: colors.accent,
+  },
+  folderChipText: {
+    color: colors.textSecondary,
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  folderChipTextActive: {
+    color: colors.accent,
+  },
   filters: {
     flexDirection: "row",
     gap: spacing.sm,
     paddingHorizontal: spacing.md,
-    paddingVertical: spacing.md,
+    paddingVertical: spacing.sm + 4,
   },
   filterChip: {
     paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm,
+    paddingVertical: spacing.xs + 3,
     borderRadius: radius.full,
     backgroundColor: colors.surface,
     borderWidth: 1,
@@ -410,11 +621,13 @@ const styles = StyleSheet.create({
   empty: {
     alignItems: "center",
     paddingTop: spacing.xl * 2,
+    paddingHorizontal: spacing.lg,
     gap: spacing.md,
   },
   emptyText: {
     color: colors.textMuted,
-    fontSize: 15,
+    fontSize: 14,
+    textAlign: "center",
+    lineHeight: 20,
   },
 });
-

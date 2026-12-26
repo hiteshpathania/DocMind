@@ -35,20 +35,24 @@ class UserResponse(BaseModel):
 
 # ── Documents ───────────────────────────────────────────────────────────────
 
-DocumentType = Literal["pdf", "image", "docx", "xlsx", "txt", "other"]
+DocumentType = Literal["pdf", "image", "docx", "xlsx", "csv", "json", "txt", "other"]
 
 
 class DocumentItem(BaseModel):
-    """Matches frontend DocumentItem interface exactly."""
+    """Matches frontend DocumentItem interface."""
     id: str
     name: str
     type: DocumentType
     folder: str
+    folderId: str | None = None
+    relativePath: str | None = None
+    source: Literal["upload", "folder_scan"] | None = None
     size: str
     modifiedAt: str
     summary: str
     tags: list[str]
     synced: bool
+    extractionStatus: Literal["extracted", "partial", "metadata_only", "error"] | None = None
 
 
 class DocumentUploadResponse(BaseModel):
@@ -66,10 +70,11 @@ class DocumentListResponse(BaseModel):
 class ChatRequest(BaseModel):
     query: str = Field(min_length=1, max_length=2000)
     session_id: UUID | None = None
+    folder: str | None = None
 
 
 class ChatMessageResponse(BaseModel):
-    """Matches frontend ChatMessage interface exactly."""
+    """Matches frontend ChatMessage interface."""
     id: str
     role: Literal["user", "assistant"]
     content: str
@@ -82,6 +87,7 @@ class ChatMessageResponse(BaseModel):
 class SearchRequest(BaseModel):
     query: str = Field(min_length=1, max_length=500)
     limit: int = Field(default=10, ge=1, le=50)
+    folder: str | None = None
 
 
 class SearchResponse(BaseModel):
@@ -92,14 +98,37 @@ class SearchResponse(BaseModel):
 
 # ── Sync ────────────────────────────────────────────────────────────────────
 
+class SyncFolderCreate(BaseModel):
+    name: str | None = Field(default=None, max_length=255)
+    path: str = Field(min_length=1, max_length=1024)
+    recursive: bool = True
+    scan_now: bool = True
+
+
 class SyncFolderItem(BaseModel):
-    """Matches frontend SyncFolder interface exactly."""
+    """Matches frontend SyncFolder interface."""
     id: str
     name: str
     path: str
     fileCount: int
+    subfolderCount: int = 0
+    skippedCount: int = 0
     lastSynced: str
-    status: Literal["synced", "syncing", "pending", "error"]
+    status: Literal["synced", "syncing", "pending", "error", "revoked"]
+    permissionGranted: bool = True
+    recursive: bool = True
+    errorMessage: str | None = None
+
+
+class SyncFolderScanResponse(BaseModel):
+    folder: SyncFolderItem
+    added: int
+    updated: int
+    skipped: int
+    removed: int
+    failed: int
+    subfoldersVisited: int
+    errors: list[str] = Field(default_factory=list)
 
 
 class SyncStatusResponse(BaseModel):

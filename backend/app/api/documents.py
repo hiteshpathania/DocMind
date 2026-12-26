@@ -1,8 +1,9 @@
-import shutil
+import mimetypes
 import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
@@ -13,14 +14,15 @@ from app.schemas import DocumentItem, DocumentListResponse, DocumentUploadRespon
 from app.services.document_processor import process_uploaded_file
 from app.services.redis_client import cache_delete_pattern
 from app.services.search import index_document, search_documents_as_items
-from app.utils.helpers import document_to_item
+from app.utils.helpers import document_to_item, sanitize_folder_name
 
 router = APIRouter(prefix="/api/documents", tags=["Documents"])
 settings = get_settings()
 
 ALLOWED_EXTENSIONS = {
     ".pdf", ".jpg", ".jpeg", ".png", ".gif", ".webp",
-    ".doc", ".docx", ".xls", ".xlsx", ".txt", ".md",
+    ".doc", ".docx", ".xls", ".xlsx", ".csv", ".tsv",
+    ".json", ".txt", ".md", ".log", ".xml", ".html", ".htm",
 }
 
 
@@ -34,17 +36,20 @@ async def upload_document(
     if not file.filename:
         raise HTTPException(status_code=400, detail="No filename provided")
 
-    ext = Path(file.filename).suffix.lower()
+    original_name = Path(file.filename).name
+    ext = Path(original_name).suffix.lower()
     if ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(
             status_code=400,
             detail=f"File type not supported. Allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}",
         )
 
-    content = await file.read()
+    # Read up to max_upload_bytes + 1 so oversized payloads are rejected without buffering arbitrarily large files
+    content = await file.read(settings.max_upload_bytes + 1)
     if len(content) > settings.max_upload_bytes:
         raise HTTPException(status_code=400, detail=f"File too large. Max {settings.max_upload_size_mb}MB")
 
+    clean_folder = sanitize_folder_name(folder)
     user_dir = settings.upload_path / str(current_user.id)
     user_dir.mkdir(parents=True, exist_ok=True)
 
@@ -52,18 +57,22 @@ async def upload_document(
     file_path = user_dir / safe_name
     file_path.write_bytes(content)
 
-    processed = process_uploaded_file(file_path, file.filename, file.content_type)
+    processed = process_uploaded_file(file_path, original_name, file.content_type, folder=clean_folder)
 
     document = Document(
         user_id=current_user.id,
-        name=file.filename,
+        name=original_name,
         file_type=processed["file_type"],
-        folder=folder,
+        folder=clean_folder,
+        relative_path=original_name,
+        source="upload",
         file_path=str(file_path),
         file_size=len(content),
         summary=processed["summary"],
         tags=processed["tags"],
         content_text=processed["content_text"],
+        content_hash=processed["content_hash"],
+        extraction_status=processed["extraction_status"],
         synced=True,
         indexed=False,
     )
@@ -82,8 +91,9 @@ async def upload_document(
 
 @router.get("", response_model=DocumentListResponse)
 def list_documents(
-    type: str | None = Query(default=None, description="Filter by type: pdf, image, docx, etc."),
-    search: str | None = Query(default=None, description="Search by name, summary, or tags"),
+    type: str | None = Query(default=None, description="Filter by type: pdf, image, docx, xlsx, csv, json, txt"),
+    folder: str | None = Query(default=None, description="Filter by folder name"),
+    search: str | None = Query(default=None, description="Search by name, path, summary, or tags"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -91,9 +101,10 @@ def list_documents(
 
     if type:
         query = query.filter(Document.file_type == type)
+    if folder:
+        query = query.filter(Document.folder == folder)
 
     documents = query.order_by(Document.updated_at.desc()).all()
-
     items = [document_to_item(d) for d in documents]
 
     if search:
@@ -102,6 +113,7 @@ def list_documents(
             i for i in items
             if q in i["name"].lower()
             or q in i["summary"].lower()
+            or q in (i.get("relativePath") or "").lower()
             or any(q in t or t in q for t in i["tags"])
             or q in i["folder"].lower()
         ]
@@ -112,11 +124,12 @@ def list_documents(
 @router.get("/search", response_model=SearchResponse)
 def semantic_search(
     q: str = Query(..., min_length=1, description="Search query"),
+    folder: str | None = Query(default=None, description="Optional folder filter"),
     limit: int = Query(default=10, ge=1, le=50),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    results = search_documents_as_items(db, current_user.id, q, limit)
+    results = search_documents_as_items(db, current_user.id, q, limit, folder=folder)
     return SearchResponse(query=q, results=[DocumentItem(**r) for r in results], total=len(results))
 
 
@@ -150,16 +163,22 @@ def delete_document(
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
 
-    file_path = Path(doc.file_path)
-    if file_path.exists():
-        file_path.unlink()
+    # Safety: only unlink server-managed upload copies; never delete user's original files inside scanned folders
+    if getattr(doc, "source", "upload") != "folder_scan":
+        file_path = Path(doc.file_path)
+        upload_root = settings.upload_path.resolve()
+        try:
+            resolved = file_path.resolve()
+            resolved.relative_to(upload_root)
+            if resolved.exists():
+                resolved.unlink()
+        except ValueError:
+            pass
 
     db.delete(doc)
     db.commit()
     cache_delete_pattern(f"docs:{current_user.id}:*")
 
-
-from fastapi.responses import FileResponse
 
 @router.get("/{document_id}/file")
 def get_document_file(
@@ -179,11 +198,10 @@ def get_document_file(
     if not file_path.exists():
         raise HTTPException(status_code=404, detail="File not found on disk")
 
-    # Set content disposition to inline so it displays in-browser if possible
-    # instead of forcing a download attachment
+    guessed_type, _ = mimetypes.guess_type(doc.name)
     return FileResponse(
         path=file_path,
         filename=doc.name,
-        media_type="application/octet-stream"
+        media_type=guessed_type or "application/octet-stream",
+        content_disposition_type="inline",
     )
-

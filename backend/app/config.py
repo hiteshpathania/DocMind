@@ -27,7 +27,13 @@ class Settings(BaseSettings):
     max_upload_size_mb: int = 50
 
     cors_origins: str = "http://localhost:8081,http://localhost:19006"
-    hackathon_mode: bool = True
+    hackathon_mode: bool = False
+
+    # Comma-separated absolute directories the server is permitted to scan recursively.
+    # Leave empty to restrict scanning only to upload_dir.
+    allowed_scan_roots: str = ""
+    max_scan_depth: int = 8
+    max_scan_files: int = 1000
 
     @property
     def cors_origin_list(self) -> list[str]:
@@ -38,6 +44,15 @@ class Settings(BaseSettings):
         path = Path(self.upload_dir)
         path.mkdir(parents=True, exist_ok=True)
         return path
+
+    @property
+    def allowed_scan_root_paths(self) -> list[Path]:
+        roots = [self.upload_path.resolve()]
+        for raw in self.allowed_scan_roots.split(","):
+            entry = raw.strip()
+            if entry:
+                roots.append(Path(entry).expanduser().resolve())
+        return roots
 
     @property
     def max_upload_bytes(self) -> int:

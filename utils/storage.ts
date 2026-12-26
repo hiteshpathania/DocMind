@@ -3,7 +3,7 @@ import * as FileSystem from "expo-file-system";
 import * as Sharing from "expo-sharing";
 import { Platform, Alert } from "react-native";
 import { STORAGE_KEYS } from "@/constants/config";
-import { DocumentItem, ChatMessage } from "@/constants/types";
+import { DocumentItem, ChatMessage, SyncFolder } from "@/constants/types";
 
 export const DOCUMENTS_DIR = Platform.OS === "web" ? "documents/" : `${FileSystem.documentDirectory}documents/`;
 
@@ -221,9 +221,129 @@ export const openLocalDocument = async (uri: string, filename: string) => {
       Alert.alert("Error", "Local file viewer is not supported on this platform.");
       return;
     }
+    if (uri.startsWith("content://")) {
+      const info = await FileSystem.getInfoAsync(uri);
+      if (!info.exists) {
+        Alert.alert("File Unavailable", `${filename} could not be accessed. Please re-scan its folder.`);
+        return;
+      }
+      // Copy content:// URI to cache before sharing if needed for broader viewer compatibility
+      const safeName = filename.replace(/[^a-zA-Z0-9._-]/g, "_");
+      const tempUri = `${FileSystem.cacheDirectory}${safeName}`;
+      await FileSystem.copyAsync({ from: uri, to: tempUri });
+      await Sharing.shareAsync(tempUri);
+      return;
+    }
     await Sharing.shareAsync(uri);
   } catch (e) {
     console.error("Failed to open doc natively:", e);
     Alert.alert("Error", "Failed to open document.");
   }
+};
+
+export const getStoredSyncFolders = async (): Promise<SyncFolder[]> => {
+  try {
+    const data = await AsyncStorage.getItem(STORAGE_KEYS.SYNC_FOLDERS);
+    return data ? JSON.parse(data) : [];
+  } catch (e) {
+    console.error("Failed to load sync folders", e);
+    return [];
+  }
+};
+
+export const saveStoredSyncFolders = async (folders: SyncFolder[]) => {
+  try {
+    await AsyncStorage.setItem(STORAGE_KEYS.SYNC_FOLDERS, JSON.stringify(folders));
+  } catch (e) {
+    console.error("Failed to save sync folders", e);
+  }
+};
+
+export const setDocumentFullText = async (docId: string, text: string): Promise<void> => {
+  try {
+    await AsyncStorage.setItem(`${STORAGE_KEYS.FULL_TEXT_PREFIX}${docId}`, text);
+  } catch (e) {
+    console.error(`Failed to save extracted text for ${docId}`, e);
+  }
+};
+
+export const getDocumentFullText = async (docId: string): Promise<string> => {
+  try {
+    const perDoc = await AsyncStorage.getItem(`${STORAGE_KEYS.FULL_TEXT_PREFIX}${docId}`);
+    if (perDoc !== null) return perDoc;
+
+    // Fallback to legacy single JSON map for previously uploaded documents
+    const legacy = await AsyncStorage.getItem(STORAGE_KEYS.FULL_TEXTS);
+    if (legacy) {
+      const map = JSON.parse(legacy);
+      return typeof map[docId] === "string" ? map[docId] : "";
+    }
+    return "";
+  } catch (e) {
+    console.error(`Failed to load extracted text for ${docId}`, e);
+    return "";
+  }
+};
+
+export const deleteDocumentFullText = async (docId: string): Promise<void> => {
+  try {
+    await AsyncStorage.removeItem(`${STORAGE_KEYS.FULL_TEXT_PREFIX}${docId}`);
+    const legacy = await AsyncStorage.getItem(STORAGE_KEYS.FULL_TEXTS);
+    if (legacy) {
+      const map = JSON.parse(legacy);
+      if (docId in map) {
+        delete map[docId];
+        await AsyncStorage.setItem(STORAGE_KEYS.FULL_TEXTS, JSON.stringify(map));
+      }
+    }
+  } catch (e) {
+    console.error(`Failed to delete extracted text for ${docId}`, e);
+  }
+};
+
+export const getAllFullTextsForDocs = async (docs: DocumentItem[]): Promise<Record<string, string>> => {
+  const result: Record<string, string> = {};
+  if (docs.length === 0) return result;
+
+  try {
+    const keys = docs.map((d) => `${STORAGE_KEYS.FULL_TEXT_PREFIX}${d.id}`);
+    const pairs = await AsyncStorage.multiGet(keys);
+    const missingIds: string[] = [];
+
+    pairs.forEach(([, value], index) => {
+      const id = docs[index].id;
+      if (value !== null) {
+        result[id] = value;
+      } else {
+        missingIds.push(id);
+      }
+    });
+
+    if (missingIds.length > 0) {
+      const legacyRaw = await AsyncStorage.getItem(STORAGE_KEYS.FULL_TEXTS);
+      if (legacyRaw) {
+        const legacyMap = JSON.parse(legacyRaw);
+        for (const id of missingIds) {
+          if (typeof legacyMap[id] === "string") {
+            result[id] = legacyMap[id];
+          }
+        }
+      }
+    }
+  } catch (e) {
+    console.error("Failed to batch-load extracted texts", e);
+  }
+  return result;
+};
+
+export const formatRelativeTime = (isoString: string | undefined): string => {
+  if (!isoString) return "Never";
+  const date = new Date(isoString);
+  if (Number.isNaN(date.getTime())) return isoString;
+
+  const diffSeconds = Math.max(0, Math.floor((Date.now() - date.getTime()) / 1000));
+  if (diffSeconds < 60) return "Just now";
+  if (diffSeconds < 3600) return `${Math.floor(diffSeconds / 60)} min ago`;
+  if (diffSeconds < 86400) return `${Math.floor(diffSeconds / 3600)} hr ago`;
+  return `${Math.floor(diffSeconds / 86400)} days ago`;
 };

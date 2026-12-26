@@ -8,6 +8,8 @@ const typeIcons: Record<DocumentItem["type"], keyof typeof Ionicons.glyphMap> = 
   image: "image",
   docx: "document",
   xlsx: "grid",
+  csv: "stats-chart",
+  json: "code-slash",
   txt: "reader",
   other: "folder-open",
 };
@@ -17,6 +19,8 @@ const typeColors: Record<DocumentItem["type"], string> = {
   image: "#34D399",
   docx: "#6C8CFF",
   xlsx: "#34D399",
+  csv: "#22D3EE",
+  json: "#FBBF24",
   txt: "#94A3B8",
   other: "#64748B",
 };
@@ -36,6 +40,10 @@ export function DocumentCard({
   onDownload,
   onDelete,
 }: DocumentCardProps) {
+  const locationLabel = document.relativePath
+    ? `${document.folder}/${document.relativePath}`
+    : document.folder;
+
   return (
     <View style={[styles.card, compact && styles.cardCompact]}>
       <View style={styles.mainRow}>
@@ -48,9 +56,23 @@ export function DocumentCard({
           </Text>
           {!compact && <Text style={styles.summary} numberOfLines={2}>{document.summary}</Text>}
           <View style={styles.meta}>
-            <Text style={styles.metaText}>{document.folder}</Text>
+            <Text style={[styles.metaText, styles.pathText]} numberOfLines={1}>
+              {locationLabel}
+            </Text>
             <Text style={styles.dot}>•</Text>
             <Text style={styles.metaText}>{document.size}</Text>
+            {document.extractionStatus === "metadata_only" && (
+              <>
+                <Text style={styles.dot}>•</Text>
+                <Text style={styles.pending}>Metadata only</Text>
+              </>
+            )}
+            {document.extractionStatus === "error" && (
+              <>
+                <Text style={styles.dot}>•</Text>
+                <Text style={styles.errorBadge}>Parse error</Text>
+              </>
+            )}
             {!document.synced && (
               <>
                 <Text style={styles.dot}>•</Text>
@@ -129,6 +151,7 @@ const styles = StyleSheet.create({
   meta: {
     flexDirection: "row",
     alignItems: "center",
+    flexWrap: "wrap",
     gap: 6,
     marginTop: 2,
   },
@@ -136,12 +159,20 @@ const styles = StyleSheet.create({
     color: colors.textMuted,
     fontSize: 12,
   },
+  pathText: {
+    flexShrink: 1,
+    maxWidth: 180,
+  },
   dot: {
     color: colors.textMuted,
     fontSize: 12,
   },
   pending: {
     color: colors.warning,
+    fontSize: 12,
+  },
+  errorBadge: {
+    color: colors.error,
     fontSize: 12,
   },
   actionsRow: {

@@ -1,6 +1,7 @@
 import { Ionicons } from "@expo/vector-icons";
 import { LinearGradient } from "expo-linear-gradient";
-import { useCallback, useRef, useState, useEffect } from "react";
+import { useFocusEffect } from "expo-router";
+import { useCallback, useRef, useState } from "react";
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -16,73 +17,91 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import { ChatBubble } from "@/components/ChatBubble";
 import { ChatInput } from "@/components/ChatInput";
 import { QuickPromptsRow } from "@/components/QuickPrompt";
+import { STORAGE_KEYS } from "@/constants/config";
 import { initialChatMessages } from "@/constants/mockData";
 import { colors, spacing, radius } from "@/constants/theme";
-import { ChatMessage, DocumentItem } from "@/constants/types";
-import { getStoredDocuments, getStoredChatMessages, saveStoredChatMessages } from "@/utils/storage";
+import { ChatMessage, DocumentItem, SyncFolder } from "@/constants/types";
 import { queryGeminiChat, isGeminiKeyConfigured } from "@/utils/gemini";
-import { searchDocuments } from "@/utils/search";
+import { buildLocalAnswer, searchDocuments } from "@/utils/search";
+import {
+  getAllFullTextsForDocs,
+  getStoredChatMessages,
+  getStoredDocuments,
+  getStoredSyncFolders,
+  saveStoredChatMessages,
+} from "@/utils/storage";
 
 const QUICK_PROMPTS = [
+  "Which documents are indexed?",
   "College admission letter",
   "March electricity bill",
   "My Aadhaar scan",
-  "Rent agreement details",
 ];
+
+const PURE_GREETINGS = new Set([
+  "hi",
+  "hello",
+  "hey",
+  "good morning",
+  "good evening",
+  "good afternoon",
+  "thanks",
+  "thank you",
+  "who are you",
+  "what can you do",
+  "help",
+]);
+
+const isGreetingMessage = (msg: string): boolean => {
+  const cleaned = msg.toLowerCase().replace(/[^a-z0-9\s]/g, "").trim();
+  if (PURE_GREETINGS.has(cleaned)) return true;
+  // Only treat very short casual greetings (e.g. "hi there", "hey docmind") as greetings —
+  // never swallow queries like "help me find my aadhaar".
+  const words = cleaned.split(/\s+/);
+  return words.length <= 3 && (words[0] === "hi" || words[0] === "hello" || words[0] === "hey");
+};
 
 export default function ChatScreen() {
   const [messages, setMessages] = useState<ChatMessage[]>(initialChatMessages);
+  const [folders, setFolders] = useState<SyncFolder[]>([]);
+  const [selectedFolderId, setSelectedFolderId] = useState<string | null>(null);
   const [input, setInput] = useState("");
   const [isThinking, setIsThinking] = useState(false);
   const [isApiKeyPresent, setIsApiKeyPresent] = useState(true);
   const scrollRef = useRef<ScrollView>(null);
 
-  const loadChat = async () => {
+  const loadState = useCallback(async () => {
     try {
-      const stored = await getStoredChatMessages();
+      const [stored, storedFolders] = await Promise.all([
+        getStoredChatMessages(),
+        getStoredSyncFolders(),
+      ]);
       if (stored.length > 0) {
         setMessages(stored);
       }
-      const keyPresent = isGeminiKeyConfigured();
-      console.log("[Chat] Checked Gemini key presence during loadChat:", keyPresent);
-      setIsApiKeyPresent(keyPresent);
+      setFolders(storedFolders);
+      setIsApiKeyPresent(isGeminiKeyConfigured());
+      setSelectedFolderId((prev) =>
+        prev && !storedFolders.some((f) => f.id === prev) ? null : prev
+      );
     } catch (e) {
-      console.error("[Chat] Failed to load chat history:", e);
+      console.error("[Chat] Failed to load state:", e);
     }
-  };
-
-  useEffect(() => {
-    console.log("[Chat] Screen component mounted. Checking settings...");
-    loadChat();
   }, []);
+
+  useFocusEffect(
+    useCallback(() => {
+      loadState();
+    }, [loadState])
+  );
 
   const handleClearChat = async () => {
     try {
-      console.log("[Chat] Clearing chat history...");
-      await AsyncStorage.removeItem("docmind_chat_messages");
+      await AsyncStorage.removeItem(STORAGE_KEYS.CHAT_MESSAGES);
       setMessages(initialChatMessages);
     } catch (e) {
       console.error("[Chat] Failed to clear chat:", e);
     }
-  };
-
-  const GREETINGS = [
-    "hi",
-    "hello",
-    "hey",
-    "good morning",
-    "good evening",
-    "good afternoon",
-    "thanks",
-    "thank you",
-    "who are you",
-    "what can you do",
-    "help",
-  ];
-
-  const isGreetingMessage = (msg: string): boolean => {
-    const cleaned = msg.toLowerCase().replace(/[^a-z0-9\s]/g, "").trim();
-    return GREETINGS.some((g) => cleaned === g || cleaned.startsWith(g + " "));
   };
 
   const sendMessage = useCallback(
@@ -90,7 +109,6 @@ export default function ChatScreen() {
       const trimmed = text.trim();
       if (!trimmed || isThinking) return;
 
-      console.log(`[Chat] sendMessage triggered. Text: "${trimmed}"`);
       const userMessage: ChatMessage = {
         id: `user-${Date.now()}`,
         role: "user",
@@ -107,78 +125,104 @@ export default function ChatScreen() {
       setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 100);
 
       try {
-        if (!isGeminiKeyConfigured()) {
-          throw new Error("Groq API Key is missing. Please configure EXPO_PUBLIC_GROQ_API_KEY.");
-        }
+        const [docs, storedFolders] = await Promise.all([
+          getStoredDocuments(),
+          getStoredSyncFolders(),
+        ]);
+        const fullTexts = await getAllFullTextsForDocs(docs);
 
-        const docs = await getStoredDocuments();
-        const fullTextsData = await AsyncStorage.getItem("docmind_full_texts");
-        const fullTexts = fullTextsData ? JSON.parse(fullTextsData) : {};
-
-        let context = "";
         let topDocs: DocumentItem[] = [];
         let replyText = "";
 
-        if (isGreetingMessage(trimmed)) {
-          console.log(`[Retrieval Trace] Greeting detected ("${trimmed}"). Skipping document search.`);
-          context = "Conversational chat (no document search requested). You may greet the user politely.";
-          topDocs = [];
+        const chatHistory: { role: "user" | "assistant"; content: string }[] = [];
+        for (const msg of messages.slice(-6)) {
+          if (msg.id === "welcome") continue;
+          chatHistory.push({
+            role: msg.role === "user" ? "user" : "assistant",
+            content: msg.content,
+          });
+        }
 
-          const chatHistory: { role: "user" | "assistant"; content: string }[] = [];
-          const recentMessages = messages.slice(-6);
-          for (const msg of recentMessages) {
-            if (msg.id === "welcome") continue;
-            chatHistory.push({
-              role: msg.role === "user" ? "user" : "assistant",
-              content: msg.content,
-            });
+        if (isGreetingMessage(trimmed)) {
+          if (isGeminiKeyConfigured()) {
+            try {
+              const scopeHint =
+                storedFolders.length > 0
+                  ? `The user has ${storedFolders.length} permissioned folder(s) indexed with ${docs.length} document(s).`
+                  : `The user currently has ${docs.length} document(s) indexed.`;
+              replyText = await queryGeminiChat(
+                trimmed,
+                `Conversational greeting. ${scopeHint} Greet politely and offer to search inside their permissioned folders.`,
+                chatHistory
+              );
+            } catch {
+              replyText =
+                `Hi! I'm DocMind. I currently have **${docs.length}** document(s) indexed across **${storedFolders.length}** permissioned folder(s). Ask me about any file or data inside them!`;
+            }
+          } else {
+            replyText =
+              `Hi! I'm DocMind (local search mode). I have **${docs.length}** document(s) indexed across **${storedFolders.length}** permissioned folder(s). Ask me about any file, subfolder, or content inside them!`;
           }
-          replyText = await queryGeminiChat(trimmed, context, chatHistory);
         } else {
-          const searchResults = searchDocuments(docs, trimmed, fullTexts);
+          const searchResults = searchDocuments(docs, trimmed, fullTexts, selectedFolderId);
           const relevantResults = searchResults.filter((r) => r.score > 0);
 
-          console.log(`Question: ${trimmed}`);
-          console.log(`Matched documents: ${relevantResults.map((r) => r.doc.name).join(", ") || "None"}`);
-          console.log(`Scores: ${searchResults.map((r) => `${r.doc.name}: ${r.score}`).join(", ") || "None"}`);
-
+          let pickedResults = relevantResults;
           if (relevantResults.length > 0) {
             const topScore = relevantResults[0].score;
-            const filteredResults = topScore >= 200
-              ? relevantResults.filter((r) => r.score >= Math.max(100, topScore * 0.25))
-              : relevantResults;
-
-            topDocs = filteredResults.slice(0, 3).map((r) => r.doc);
-          } else {
-            topDocs = [];
+            pickedResults =
+              topScore >= 200
+                ? relevantResults.filter((r) => r.score >= Math.max(100, topScore * 0.25))
+                : relevantResults;
+            pickedResults = pickedResults.slice(0, 3);
+            topDocs = pickedResults.map((r) => r.doc);
           }
 
-          if (topDocs.length > 0) {
-            // Build context from ALL matched documents
-            const contextParts = topDocs.map((doc, i) => {
-              const docText = fullTexts[doc.id] || doc.summary || "";
-              return `Document [${i + 1}]: ${doc.name}\nType: ${doc.type}\nTags: ${doc.tags.join(", ")}\nSummary: ${doc.summary}\nExtracted Content:\n${docText.slice(0, 6000)}`;
-            });
-            context = contextParts.join("\n\n");
-
-            console.log(`Context length: ${context.length}`);
-            console.log(`Groq request sent: true`);
-
-            const chatHistory: { role: "user" | "assistant"; content: string }[] = [];
-            const recentMessages = messages.slice(-6);
-            for (const msg of recentMessages) {
-              if (msg.id === "welcome") continue;
-              chatHistory.push({
-                role: msg.role === "user" ? "user" : "assistant",
-                content: msg.content,
-              });
-            }
-
-            replyText = await queryGeminiChat(trimmed, context, chatHistory);
+          if (pickedResults.length === 0) {
+            replyText = buildLocalAnswer(trimmed, [], docs, storedFolders);
+          } else if (!isGeminiKeyConfigured()) {
+            replyText = buildLocalAnswer(
+              trimmed,
+              pickedResults,
+              docs,
+              storedFolders,
+              "no Groq API key configured"
+            );
           } else {
-            // Only return fallback when NO documents are found
-            console.log("[Retrieval Trace] No relevant documents found. Returning fallback response.");
-            replyText = "I couldn't find this information in your uploaded documents.";
+            const contextParts = pickedResults.map((result, i) => {
+              const doc = result.doc;
+              const docText = fullTexts[doc.id] || doc.summary || "";
+              const location = doc.relativePath ? `${doc.folder}/${doc.relativePath}` : doc.folder;
+              const status = doc.extractionStatus || "extracted";
+              const contentExcerpt =
+                docText.length > 5000
+                  ? `Most relevant excerpt:\n${result.snippet}\n\nDocument start:\n${docText.slice(0, 3500)}`
+                  : docText;
+
+              return (
+                `Document [${i + 1}]: ${doc.name}\n` +
+                `Folder Path: ${location}\n` +
+                `Type: ${doc.type}\n` +
+                `Extraction Status: ${status}${doc.extractionNote ? ` (${doc.extractionNote})` : ""}\n` +
+                `Tags: ${doc.tags.join(", ")}\n` +
+                `Summary: ${doc.summary}\n` +
+                `Extracted Content:\n${contentExcerpt}`
+              );
+            });
+            const context = contextParts.join("\n\n---\n\n");
+
+            try {
+              replyText = await queryGeminiChat(trimmed, context, chatHistory);
+            } catch (apiError) {
+              console.warn("[Chat] Cloud AI failed, falling back to local answer:", apiError);
+              replyText = buildLocalAnswer(
+                trimmed,
+                pickedResults,
+                docs,
+                storedFolders,
+                "AI endpoint unreachable"
+              );
+            }
           }
         }
 
@@ -194,15 +238,13 @@ export default function ChatScreen() {
         setMessages(updated);
         saveStoredChatMessages(updated);
       } catch (error) {
-        console.error("[Chat] error in query flow:", error);
-
+        console.error("[Chat] Unexpected error in query flow:", error);
         const assistantMessage: ChatMessage = {
           id: `assistant-${Date.now()}`,
           role: "assistant",
-          content: "AI is temporarily unavailable.",
+          content: "Could not search your indexed folders right now. Please try again.",
           timestamp: new Date().toISOString(),
         };
-
         const updated = [...newMsgs, assistantMessage];
         setMessages(updated);
         saveStoredChatMessages(updated);
@@ -212,7 +254,7 @@ export default function ChatScreen() {
 
       setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 100);
     },
-    [messages, isThinking]
+    [messages, isThinking, selectedFolderId]
   );
 
   return (
@@ -221,7 +263,11 @@ export default function ChatScreen() {
         <View style={styles.headerRow}>
           <View>
             <Text style={styles.title}>DocMind</Text>
-            <Text style={styles.subtitle}>Serverless Document AI Assistant (Groq LLM)</Text>
+            <Text style={styles.subtitle}>
+              {isApiKeyPresent
+                ? "AI Assistant over Permissioned Folders"
+                : "Local Search Mode over Permissioned Folders"}
+            </Text>
           </View>
           <View style={styles.headerRight}>
             <Pressable
@@ -229,13 +275,13 @@ export default function ChatScreen() {
               onPress={handleClearChat}
             >
               <Ionicons name="trash-outline" size={16} color={colors.textSecondary} />
-              <Text style={styles.clearBtnText}>Clear Chat</Text>
+              <Text style={styles.clearBtnText}>Clear</Text>
             </Pressable>
             <View style={[styles.statusDot, isApiKeyPresent && styles.statusOnline]}>
               <Ionicons
-                name={isApiKeyPresent ? "sparkles" : "alert-circle"}
+                name={isApiKeyPresent ? "sparkles" : "search"}
                 size={18}
-                color={isApiKeyPresent ? colors.accent : colors.error}
+                color={isApiKeyPresent ? colors.accent : colors.warning}
               />
             </View>
           </View>
@@ -244,17 +290,70 @@ export default function ChatScreen() {
 
       {!isApiKeyPresent && (
         <View style={styles.warningBanner}>
-          <Ionicons name="warning" size={16} color={colors.warning} />
+          <Ionicons name="information-circle" size={16} color={colors.warning} />
           <Text style={styles.warningText}>
-            Groq API key is not configured. Please set the EXPO_PUBLIC_GROQ_API_KEY environment variable.
+            Local search fallback active. Set EXPO_PUBLIC_GROQ_API_KEY for full AI summaries.
           </Text>
+        </View>
+      )}
+
+      {folders.length > 0 && (
+        <View style={styles.scopeBar}>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.scopeChips}
+          >
+            <Pressable
+              style={[styles.scopeChip, selectedFolderId === null && styles.scopeChipActive]}
+              onPress={() => setSelectedFolderId(null)}
+            >
+              <Ionicons
+                name="layers-outline"
+                size={12}
+                color={selectedFolderId === null ? colors.primary : colors.textMuted}
+              />
+              <Text
+                style={[
+                  styles.scopeChipText,
+                  selectedFolderId === null && styles.scopeChipTextActive,
+                ]}
+              >
+                All Folders
+              </Text>
+            </Pressable>
+            {folders.map((folder) => (
+              <Pressable
+                key={folder.id}
+                style={[
+                  styles.scopeChip,
+                  selectedFolderId === folder.id && styles.scopeChipActive,
+                ]}
+                onPress={() => setSelectedFolderId(folder.id)}
+              >
+                <Ionicons
+                  name="folder-outline"
+                  size={12}
+                  color={selectedFolderId === folder.id ? colors.primary : colors.textMuted}
+                />
+                <Text
+                  style={[
+                    styles.scopeChipText,
+                    selectedFolderId === folder.id && styles.scopeChipTextActive,
+                  ]}
+                >
+                  {folder.name}
+                </Text>
+              </Pressable>
+            ))}
+          </ScrollView>
         </View>
       )}
 
       <KeyboardAvoidingView
         style={styles.flex}
         behavior={Platform.OS === "ios" ? "padding" : undefined}
-        keyboardVerticalOffset={Platform.OS === "ios" ? 0 : 0}
+        keyboardVerticalOffset={0}
       >
         <ScrollView
           ref={scrollRef}
@@ -269,7 +368,7 @@ export default function ChatScreen() {
           {isThinking && (
             <View style={styles.thinking}>
               <ActivityIndicator size="small" color={colors.primary} />
-              <Text style={styles.thinkingText}>Searching documents offline...</Text>
+              <Text style={styles.thinkingText}>Searching indexed folders...</Text>
             </View>
           )}
         </ScrollView>
@@ -321,7 +420,7 @@ const styles = StyleSheet.create({
   },
   subtitle: {
     color: colors.textSecondary,
-    fontSize: 13,
+    fontSize: 12,
     marginTop: 2,
   },
   statusDot: {
@@ -357,16 +456,49 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: spacing.sm,
-    backgroundColor: `${colors.warning}18`,
+    backgroundColor: `${colors.warning}14`,
     borderColor: `${colors.warning}33`,
     borderBottomWidth: 1,
     paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm,
+    paddingVertical: spacing.xs + 3,
   },
   warningText: {
     color: colors.warning,
     fontSize: 12,
     flex: 1,
+  },
+  scopeBar: {
+    borderBottomWidth: 1,
+    borderBottomColor: colors.border,
+    backgroundColor: colors.surface,
+  },
+  scopeChips: {
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.xs + 3,
+    gap: spacing.xs + 2,
+  },
+  scopeChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: spacing.sm + 4,
+    paddingVertical: 5,
+    borderRadius: radius.full,
+    backgroundColor: colors.background,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  scopeChipActive: {
+    backgroundColor: `${colors.primary}22`,
+    borderColor: colors.primary,
+  },
+  scopeChipText: {
+    color: colors.textSecondary,
+    fontSize: 12,
+    fontWeight: "500",
+  },
+  scopeChipTextActive: {
+    color: colors.primary,
   },
   messages: {
     padding: spacing.md,
@@ -387,4 +519,3 @@ const styles = StyleSheet.create({
     opacity: 0.8,
   },
 });
-

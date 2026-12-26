@@ -19,7 +19,15 @@ export const GROQ_MODEL = "llama-3.1-8b-instant";
 console.log("[Config] Loaded GROQ_API_KEY length:", GROQ_API_KEY ? GROQ_API_KEY.length : 0);
 console.log("[Config] Groq Model:", GROQ_MODEL);
 
+export const BACKEND_API_URL =
+  process.env.EXPO_PUBLIC_API_URL ||
+  (process.env as any)?.EXPO_PUBLIC_API_URL ||
+  "";
+
 export const STORAGE_KEYS = {
   DOCUMENTS: "docmind_documents",
   CHAT_MESSAGES: "docmind_chat_messages",
+  FULL_TEXTS: "docmind_full_texts",
+  FULL_TEXT_PREFIX: "docmind_text_",
+  SYNC_FOLDERS: "docmind_sync_folders",
 };

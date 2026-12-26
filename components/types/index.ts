@@ -1,16 +1,25 @@
-export type DocumentType = "pdf" | "image" | "docx" | "xlsx" | "txt" | "other";
+export type DocumentType = "pdf" | "image" | "docx" | "xlsx" | "csv" | "json" | "txt" | "other";
+
+export type ExtractionStatus = "extracted" | "partial" | "metadata_only" | "error";
 
 export interface DocumentItem {
   id: string;
   name: string;
   type: DocumentType;
   folder: string;
+  folderId?: string;
+  relativePath?: string;
+  source?: "upload" | "folder_scan";
   size: string;
+  sizeBytes?: number;
   modifiedAt: string;
   summary: string;
   tags: string[];
   synced: boolean;
   localUri?: string;
+  contentHash?: string;
+  extractionStatus?: ExtractionStatus;
+  extractionNote?: string;
 }
 
 export interface ChatMessage {
@@ -26,8 +35,36 @@ export interface SyncFolder {
   name: string;
   path: string;
   fileCount: number;
+  subfolderCount?: number;
+  skippedCount?: number;
   lastSynced: string;
-  status: "synced" | "syncing" | "pending" | "error";
+  status: "synced" | "syncing" | "pending" | "error" | "revoked";
+  permissionGranted: boolean;
+  recursive?: boolean;
+  platform?: "android" | "ios" | "web" | "server";
+  errorMessage?: string;
+}
+
+export interface ScanProgress {
+  folderName: string;
+  currentPath: string;
+  filesScanned: number;
+  filesAdded: number;
+  filesUpdated: number;
+  filesSkipped: number;
+  filesFailed: number;
+  subfoldersVisited: number;
+}
+
+export interface ScanResult {
+  folder: SyncFolder;
+  added: number;
+  updated: number;
+  skipped: number;
+  removed: number;
+  failed: number;
+  subfoldersVisited: number;
+  errors: string[];
 }
 
 export interface ServerStatus {
